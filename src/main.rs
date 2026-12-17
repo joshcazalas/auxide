@@ -29,7 +29,7 @@ enum Command {
     /// Replace this application's slash commands, for every server it is installed in.
     RegisterCommands {
         /// Also clear leftover per-server commands from this server.
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         guild_id: Option<u64>,
     },
     /// Parse and validate configuration without loading the Discord token.
@@ -96,6 +96,16 @@ enum VoiceSpikeSourceArgs {
 
 fn parse_url(value: &str) -> Result<Url, String> {
     Url::parse(value).map_err(|error| error.to_string())
+}
+
+#[test]
+fn registration_rejects_zero_guild_ids_during_argument_parsing() {
+    let parse = |guild| Cli::try_parse_from(["auxide", "register-commands", "--guild-id", guild]);
+    assert_eq!(
+        parse("0").unwrap_err().kind(),
+        clap::error::ErrorKind::ValueValidation
+    );
+    assert!(parse("42").is_ok());
 }
 
 fn youtube(config: &Config) -> YouTubeResolver {
