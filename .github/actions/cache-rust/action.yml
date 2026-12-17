@@ -26,9 +26,7 @@ runs:
         # Query the compiler/metadata inside Nix, not the runner's Rust install.
         cmd-format: nix develop --command {0}
         cache-bin: false
-        # PR caches speed up subsequent pushes to that PR. Manual CI and release
-        # checks on main seed a cache all PRs can read. Forks only read it.
-        save-if: >-
-          ${{ github.ref == 'refs/heads/main' ||
-              (github.event_name == 'pull_request' &&
-               github.event.pull_request.head.repo.full_name == github.repository) }}
+        # Only the originating PR can reuse a merge-ref cache. Let release
+        # checks and manual CI on main seed a shared cache for all PRs, leaving
+        # room for the Nix package instead of saving copies per pull request.
+        save-if: ${{ github.ref == 'refs/heads/main' }}

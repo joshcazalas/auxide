@@ -43,6 +43,9 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
+      # Keep file and line numbers in backtraces without full debugger data.
+      # The test profile inherits dev. Assertions and overflow checks stay on.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     permissions:
       contents: read
 
