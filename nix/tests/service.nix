@@ -11,9 +11,11 @@ let
       [[ -w "$RUNTIME_DIRECTORY" && -w "$CACHE_DIRECTORY" ]]
       [[ ! -r /var/lib/auxide/config.toml ]]
       [[ ! -w /etc/passwd ]]
-      printf '%s\n' "$EUID" > "$RUNTIME_DIRECTORY/ready"
       trap 'touch "$CACHE_DIRECTORY/stopped"; exit 0' TERM
-      while true; do sleep 1 & wait "$!"; done
+      printf '%s\n' "$EUID" > "$RUNTIME_DIRECTORY/ready"
+      # systemd can signal sleep before Bash. Waiting without a PID keeps
+      # sleep's exit status (143) from triggering errexit before the TERM trap.
+      while true; do sleep 1 & wait; done
     '';
   };
 in
