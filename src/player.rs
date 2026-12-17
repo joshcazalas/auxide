@@ -106,12 +106,9 @@ pub enum PlaybackDirective {
     SetVolume,
     StopAndDisconnect,
     Disconnect,
-    /// Leave because the idle hold expired with nothing queued.
-    ///
-    /// Separate from [`PlaybackDirective::Disconnect`] only so the departure can
-    /// be explained. Every other way of leaving was asked for by somebody who
-    /// therefore already knows why it happened.
-    IdleDisconnect,
+    /// Leave after the idle timeout. Preserve the reason for a pause even
+    /// though the session has been cleared. `None` means the queue was empty.
+    IdleDisconnect(Option<Hold>),
     /// Let go of a queue `/leave` asked to be kept, now that the hold has run out.
     ///
     /// The same countdown as [`PlaybackDirective::IdleDisconnect`], reached from
@@ -853,36 +850,17 @@ impl GuildPlayer {
                 tokio::select! {
                     command = self.receiver.recv() => command,
                     () = time::sleep_until(deadline) => {
-                        // Two different sessions run this same countdown, and
-                        // only one of them is in a voice channel. A session
-                        // holding a channel with nothing queued is leaving it,
-                        // and the room is owed an explanation. A session `/leave`
-                        // parked is only letting go of the queue it was asked to
-                        // keep — it walked out a quarter of an hour ago, so
-                        // announcing a departure would describe something that
-                        // did not happen. Which one this is has to be read
-                        // before the clear, because the clear is what erases the
-                        // difference.
+                        // Capture the destination and cause before clearing the session.
                         let origin = self.text_channel_id;
-                        let held_a_channel = self.voice_channel_id.is_some();
-                        let kept_a_queue = !self.is_empty();
-                        // A full clear, because the hold can now be reached with
-                        // a track still held: leaving with one paused would keep
-                        // a current track and a paused flag for a session that
-                        // no longer has a voice channel to play them in.
-                        self.clear();
-                        let directive = if held_a_channel {
-                            PlaybackDirective::IdleDisconnect
-                        } else if kept_a_queue {
+                        let directive = if self.voice_channel_id.is_some() {
+                            PlaybackDirective::IdleDisconnect(self.hold)
+                        } else if !self.is_empty() {
+                            // A parked queue expires without leaving voice a second time.
                             PlaybackDirective::IdleExpired
                         } else {
-                            // Parked with an empty queue, so `/leave` promised
-                            // to keep nothing and nothing has been lost. There
-                            // is no event here to tell anybody about, and
-                            // inventing one would be the same mistake in the
-                            // other direction.
                             PlaybackDirective::None
                         };
+                        self.clear();
                         // Only the final notice belongs to the previous session.
                         let mut transition = self.transition(directive);
                         transition.snapshot.text_channel_id = origin;
@@ -2096,7 +2074,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(idle.directive, PlaybackDirective::IdleDisconnect);
+        assert_eq!(idle.directive, PlaybackDirective::IdleDisconnect(None));
 
         player.shutdown().await.unwrap();
         task.await.unwrap();
@@ -2558,8 +2536,10 @@ mod tests {
             time::timeout(Duration::from_millis(200), transitions.recv())
                 .await
                 .unwrap()
-                .is_some_and(|transition| transition.directive
-                    != PlaybackDirective::IdleDisconnect)
+                .is_some_and(|transition| !matches!(
+                    transition.directive,
+                    PlaybackDirective::IdleDisconnect(_)
+                ))
         );
 
         player.shutdown().await.unwrap();
@@ -2637,7 +2617,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(idle.directive, PlaybackDirective::IdleDisconnect);
+        assert_eq!(idle.directive, PlaybackDirective::IdleDisconnect(None));
         assert_eq!(idle.snapshot.text_channel_id, Some(77));
         assert_eq!(player.snapshot().await.unwrap().text_channel_id, None);
         assert_eq!(
@@ -2682,7 +2662,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(idle.directive, PlaybackDirective::IdleDisconnect);
+        assert_eq!(idle.directive, PlaybackDirective::IdleDisconnect(None));
         assert_eq!(idle.snapshot.voice_channel_id, None);
 
         player.shutdown().await.unwrap();
@@ -2723,7 +2703,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(idle.directive, PlaybackDirective::IdleDisconnect);
+        assert_eq!(idle.directive, PlaybackDirective::IdleDisconnect(None));
 
         player.shutdown().await.unwrap();
         task.await.unwrap();
@@ -2794,7 +2774,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(idle.directive, PlaybackDirective::IdleDisconnect);
+        assert_eq!(
+            idle.directive,
+            PlaybackDirective::IdleDisconnect(Some(Hold::Requested))
+        );
         // Leaving with a track still held would keep a current track and a
         // paused flag for a session with no voice channel to play them in.
         assert!(idle.snapshot.is_empty());

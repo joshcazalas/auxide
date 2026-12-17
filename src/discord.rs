@@ -416,9 +416,23 @@ impl Announcer {
             .is_some_and(|guild| guild.announce_tracks)
     }
 
-    /// Describes how long an emptied queue keeps its voice channel.
+    /// Describes how long an idle session is kept.
     fn idle_hold(&self) -> String {
         idle_hold(&self.config)
+    }
+
+    fn idle_disconnect_notice(&self, hold: Option<Hold>) -> Announcement {
+        let duration = self.idle_hold();
+        let message = match hold {
+            Some(Hold::Requested) => format!(
+                "Playback was paused for {duration}, so I cleared the queue and left the voice channel."
+            ),
+            Some(Hold::Abandoned) => format!(
+                "No one returned for {duration}, so I cleared the queue and left the voice channel."
+            ),
+            None => format!("The queue was empty for {duration}, so I left the voice channel."),
+        };
+        Announcement::text(message)
     }
 
     /// Posts to a server's announcement channel, if it has one.
@@ -2000,18 +2014,13 @@ async fn playback_worker(
                         )
                         .await;
                 }
-                PlaybackDirective::IdleDisconnect => {
+                PlaybackDirective::IdleDisconnect(hold) => {
                     voice.leave().await;
-                    // The only departure nobody asked for, so the only one that has
-                    // to explain itself.
                     announcer
                         .announce(
                             guild_id,
                             transition.snapshot.text_channel_id,
-                            Announcement::text(format!(
-                                "Nothing has been queued for {}, so I have left the voice channel.",
-                                announcer.idle_hold()
-                            )),
+                            announcer.idle_disconnect_notice(hold),
                         )
                         .await;
                 }
@@ -3059,14 +3068,31 @@ idle_timeout_seconds = 900
     #[tokio::test]
     async fn timeout_notices_follow_the_last_session_and_distinguish_parked_queues() {
         let session = Session::start(Duration::from_millis(100)).await;
-        for (index, hold) in [Some(Hold::Requested), Some(Hold::Abandoned), None]
-            .into_iter()
-            .enumerate()
-        {
-            let mut track = item(1);
+        let cases = [
+            (
+                Some(Hold::Requested),
+                "Playback was paused for 15 minutes, so I cleared the queue and left the voice channel.",
+            ),
+            (
+                Some(Hold::Abandoned),
+                "No one returned for 15 minutes, so I cleared the queue and left the voice channel.",
+            ),
+            (
+                None,
+                "The queue I kept when I left has expired after 15 minutes.",
+            ),
+        ];
+        for (index, (hold, expected)) in cases.into_iter().enumerate() {
             let channel = 90 + index as u64;
-            track.response_channel_id = channel;
-            session.player.enqueue(track, VOICE_CHANNEL).await.unwrap();
+            let mut tracks = vec![item(1), item(2)];
+            for track in &mut tracks {
+                track.response_channel_id = channel;
+            }
+            session
+                .player
+                .enqueue_all(tracks, VOICE_CHANNEL)
+                .await
+                .unwrap();
             if let Some(reason) = hold {
                 session.player.hold(reason).await.unwrap();
             } else {
@@ -3083,10 +3109,7 @@ idle_timeout_seconds = 900
                     .path
                     .ends_with(&format!("/channels/{channel}/messages"))
             );
-            let content = notice.body["content"].as_str().unwrap();
-            assert!(content.contains("15 minutes"));
-            assert_eq!(content.contains("left the voice channel"), hold.is_some());
-            assert_eq!(content.contains("expired"), hold.is_none());
+            assert_eq!(notice.body["content"], expected);
             assert_eq!(
                 session.player.snapshot().await.unwrap().text_channel_id,
                 None
@@ -3112,6 +3135,13 @@ idle_timeout_seconds = 900
         assert_eq!(
             session.voice.actions()[2..],
             [VoiceAction::Stopped, VoiceAction::Left]
+        );
+        session.discord.settle(1).await.unwrap();
+        let notices = session.discord.requests();
+        assert!(notices[0].path.ends_with("/channels/99/messages"));
+        assert_eq!(
+            notices[0].body["content"],
+            "The queue was empty for 15 minutes, so I left the voice channel."
         );
         session.finish().await;
     }
