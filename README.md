@@ -21,6 +21,11 @@ in [config.toml](config.example.toml).
 
 - a `/help` built from the same list Discord is given, so it can never describe a command
   that is not there;
+- private playback progress on `/now-playing` when the player can report it;
+- `/play-next` for one track and `/move` for changing waiting positions;
+- optional turns by requester with `/fairqueue`, with first-in, first-out ordering by default;
+- private confirmation for repeated videos and optional duplicate filtering on playlists and imports;
+- scheduled stops with `/stop after:current` or `/stop minutes:30`, cancelled with `/stop cancel:true`;
 - vote-to-skip for the current track, and bulk removal of waiting ones by position or requester;
 - a bounded history of what already played, with `/export` and `/import` to save and restore a queue;
 - search suggestions while typing `/play`, answered from memory so a keystroke never waits;
