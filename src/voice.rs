@@ -22,7 +22,10 @@ use songbird::{
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-use crate::{audio::AudioPipeline, source::TrackMetadata};
+use crate::{
+    audio::{AudioPipeline, StreamHealth},
+    source::TrackMetadata,
+};
 
 /// Told once when the track it was given to finishes.
 #[async_trait]
@@ -253,9 +256,9 @@ impl SongbirdGateway {
 impl VoiceGateway for SongbirdGateway {
     async fn prepare(&self, track: &TrackMetadata) -> Result<Prepared, VoiceError> {
         self.pipeline
-            .prepare(track)
+            .prepare_tracked(track)
             .await
-            .map(Prepared::new::<Input>)
+            .map(Prepared::new)
             // `{:#}` rather than `to_string`, which on an anyhow error prints
             // the outermost context and silently drops everything under it.
             //
@@ -293,13 +296,15 @@ impl VoiceGateway for SongbirdGateway {
         volume: f32,
         ended: Arc<dyn TrackEnded>,
     ) -> Result<(), VoiceError> {
-        let prepared: Input = prepared.take();
+        let (prepared, health): (Input, StreamHealth) = prepared.take();
         let call = self.connect(channel_id).await?;
         let handle = call.lock().await.play_only_input(prepared);
         if let Err(error) = handle.set_volume(volume) {
             tracing::warn!(%error, guild_id = self.guild_id, "failed to set playback volume");
         }
-        if let Err(error) = handle.add_event(Event::Track(TrackEvent::End), EndedEvent { ended }) {
+        if let Err(error) =
+            handle.add_event(Event::Track(TrackEvent::End), EndedEvent { health, ended })
+        {
             let _ = handle.stop();
             return Err(VoiceError::Play(full_cause(&error)));
         }
@@ -336,6 +341,7 @@ impl VoiceGateway for SongbirdGateway {
 
 /// Bridges Songbird's completion event onto [`TrackEnded`].
 struct EndedEvent {
+    health: StreamHealth,
     ended: Arc<dyn TrackEnded>,
 }
 
@@ -346,7 +352,7 @@ impl VoiceEventHandler for EndedEvent {
             EventContext::Track([(state, _)]) => match &state.playing {
                 PlayMode::Stop => return Some(Event::Cancel),
                 PlayMode::Errored(error) => Err(error.to_string()),
-                _ => Ok(()),
+                _ => self.health.check(),
             },
             _ => Err("unexpected track completion event".to_owned()),
         };
@@ -411,6 +417,7 @@ mod tests {
             };
             let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
             let handler = super::EndedEvent {
+                health: super::StreamHealth::default(),
                 ended: Arc::new(Finished(sent)),
             };
             let event = handler
