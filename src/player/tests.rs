@@ -1381,6 +1381,18 @@ async fn moves_use_final_positions_and_leave_the_playing_track_and_votes_alone()
 }
 
 #[tokio::test]
+async fn even_empty_queues_have_a_distinct_identity_after_guild_reinstallation() {
+    let start = || spawn_guild_player(1, 8, 16, 1, Duration::from_secs(60), 50);
+    let (original, _effects, _task) = start();
+    let before = original.snapshot().await.unwrap();
+    original.shutdown().await.unwrap();
+    let (replacement, _effects, _task) = start();
+    let after = replacement.snapshot().await.unwrap();
+    assert!(before.is_empty() && after.is_empty());
+    assert_ne!(before.playback_id, after.playback_id);
+}
+
+#[tokio::test]
 async fn next_choices_cannot_restart_a_session_after_leave_or_stop() {
     let (player, _effects, _task) = spawn_guild_player(1, 8, 16, 1, Duration::from_secs(60), 50);
     let empty = Placement::Next(player.snapshot().await.unwrap().playback_id, None);

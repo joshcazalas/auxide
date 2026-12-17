@@ -495,7 +495,9 @@ pub fn spawn_guild_player(
     let actor = GuildPlayer {
         target,
         max_tracks,
-        playback_id: PlaybackId::default(),
+        // Even an empty queue can have an outstanding search picker. A
+        // replacement guild session must never accept the previous one's choice.
+        playback_id: PlaybackId(uuid::Uuid::new_v4()),
         current: None,
         failed_predecessor: None,
         pending: VecDeque::new(),
