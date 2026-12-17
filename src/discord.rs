@@ -575,10 +575,14 @@ impl BotRuntime {
         let Some(session) = self.existing_session(guild_id.get()).await else {
             return;
         };
-        let Some(seen) = occupied_voice_channel(ctx, guild_id) else {
+        let Some(seen) = occupied_voice_channel(ctx, guild_id, None) else {
             return;
         };
 
+        if session.player.playback_target().1 != Some(seen.channel_id) {
+            // A join may still be preparing in a different room.
+            return;
+        }
         let attended = !seen.listeners.is_empty();
         let _ = session
             .player
@@ -1311,19 +1315,20 @@ impl BotRuntime {
             }));
         }
 
-        // Recheck the cache in case a departure event is still being handled.
-        let needed =
-            if let Some(seen) = occupied_voice_channel(ctx, GuildId::new(authorization.guild_id)) {
-                let needed = votes_needed(seen.listeners.len());
-                authorization
-                    .session
-                    .player
-                    .retain_voters(seen.channel_id, seen.listeners)
-                    .await?;
-                needed
-            } else {
-                votes_needed(1)
-            };
+        // During initial preparation Discord has no voice state for Auxide yet.
+        // Count the people in the actor's destination even in that window.
+        let target = authorization.session.player.playback_target().1;
+        let seen = occupied_voice_channel(ctx, GuildId::new(authorization.guild_id), target)
+            .context("unable to check the current voice channel")?;
+        if Some(seen.channel_id) != target || !seen.listeners.contains(&authorization.user_id) {
+            bail!("join Auxide's current voice channel before voting");
+        }
+        let needed = votes_needed(seen.listeners.len());
+        authorization
+            .session
+            .player
+            .retain_voters(seen.channel_id, seen.listeners)
+            .await?;
         match authorization
             .session
             .player
@@ -1528,8 +1533,10 @@ impl BotRuntime {
             .voice_channel_id
             .context("Auxide is not connected to voice in this server")?;
         let bot = ctx.cache.current_user().id;
-        let current = requester_voice_channel(ctx, authorization.guild_id, bot).unwrap_or(current);
-        if current != requester {
+        if current != requester
+            || requester_voice_channel(ctx, authorization.guild_id, bot)
+                .is_some_and(|channel| channel != current)
+        {
             bail!("join Auxide's current voice channel before using that command");
         }
         Ok(())
@@ -1894,7 +1901,11 @@ struct VoiceOccupant {
 /// channel, so an administrator dragging Auxide elsewhere moves the question to
 /// the channel it actually sits in. Returning `None` while a join is still in
 /// flight is what keeps that race from reading as an empty channel.
-fn occupied_voice_channel(ctx: &Context, guild_id: GuildId) -> Option<Occupancy> {
+fn occupied_voice_channel(
+    ctx: &Context,
+    guild_id: GuildId,
+    fallback: Option<u64>,
+) -> Option<Occupancy> {
     let bot_user_id = ctx.cache.current_user().id.get();
     let guild = ctx.cache.guild(guild_id)?;
     let occupants = guild
@@ -1913,7 +1924,7 @@ fn occupied_voice_channel(ctx: &Context, guild_id: GuildId) -> Option<Occupancy>
                 .is_some_and(|member| member.user.bot),
         })
         .collect::<Vec<_>>();
-    occupancy(&occupants, bot_user_id)
+    occupancy(&occupants, bot_user_id, fallback)
 }
 
 /// Auxide's channel and the people listening there.
@@ -1925,11 +1936,16 @@ struct Occupancy {
 }
 
 /// Counts the people in whichever channel Auxide occupies.
-fn occupancy(occupants: &[VoiceOccupant], bot_user_id: u64) -> Option<Occupancy> {
+fn occupancy(
+    occupants: &[VoiceOccupant],
+    bot_user_id: u64,
+    fallback: Option<u64>,
+) -> Option<Occupancy> {
     let channel_id = occupants
         .iter()
         .find(|occupant| occupant.user_id == bot_user_id)
-        .and_then(|occupant| occupant.channel_id)?;
+        .and_then(|occupant| occupant.channel_id)
+        .or(fallback)?;
     let listeners = occupants
         .iter()
         .filter(|occupant| {
@@ -2361,11 +2377,24 @@ mod tests {
     }
 
     #[test]
+    fn skip_votes_count_the_target_room_while_voice_is_joining() {
+        let waiting = [
+            occupant(2, Some(10), false),
+            occupant(3, Some(10), false),
+            occupant(4, Some(11), false),
+        ];
+        assert!(occupancy(&waiting, 1, None).is_none());
+        let room = occupancy(&waiting, 1, Some(10)).unwrap();
+        assert_eq!(room.listeners, [2, 3].into());
+        assert_eq!(votes_needed(room.listeners.len()), 2);
+    }
+
+    #[test]
     fn occupancy_counts_only_the_people_who_could_be_listening() {
         let bot = 1;
         let alone = [occupant(bot, Some(10), true)];
         assert_eq!(
-            occupancy(&alone, bot),
+            occupancy(&alone, bot, None),
             Some(Occupancy {
                 channel_id: 10,
                 listeners: BTreeSet::new()
@@ -2373,7 +2402,10 @@ mod tests {
         );
 
         let attended = [occupant(bot, Some(10), true), occupant(2, Some(10), false)];
-        assert_eq!(occupancy(&attended, bot).unwrap().listeners, [2].into());
+        assert_eq!(
+            occupancy(&attended, bot, None).unwrap().listeners,
+            [2].into()
+        );
 
         // Someone listening somewhere else in the same server is not listening
         // here, and other music bots are not an audience either.
@@ -2383,7 +2415,7 @@ mod tests {
             occupant(3, Some(10), true),
         ];
         assert_eq!(
-            occupancy(&elsewhere, bot).unwrap().listeners,
+            occupancy(&elsewhere, bot, None).unwrap().listeners,
             BTreeSet::new()
         );
     }
