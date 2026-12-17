@@ -114,6 +114,16 @@ check pass 'a restricted listing can be skipped before delivery' \
   PROBE_TEST_REFUSAL='YouTube requires sign-in or verification' PROBE_TEST_SECOND=$'2097152\t4194304' \
   PROBE_TEST_ID=other_video PROBE_TEST_DECODE=$'other_video\t9000\t8640000\ttrue'
 check fetch 'no accessible video' PROBE_TEST_REFUSAL='no supported audio format is available'
+check pass 'first listing does not resolve but the next one plays' \
+  PROBE_TEST_REFUSAL='yt-dlp could not resolve the requested media' PROBE_TEST_SECOND=$'2097152\t4194304' \
+  PROBE_TEST_ID=other_video PROBE_TEST_DECODE=$'other_video\t9000\t8640000\ttrue'
+check fetch 'unresolved listing alone does not pass' PROBE_TEST_REFUSAL='yt-dlp could not resolve the requested media'
+check inspect 'session rate limit without an HTTP status' \
+  PROBE_TEST_REFUSAL='YouTube is rate limiting this session' PROBE_TEST_SECOND=$'2097152\t4194304'
+check inspect 'transport timeout during inspection' \
+  PROBE_TEST_REFUSAL='the source request timed out' PROBE_TEST_SECOND=$'2097152\t4194304'
+check inspect 'HTTP refusal during inspection' \
+  PROBE_TEST_REFUSAL='YouTube refused the media request (HTTP 403)' PROBE_TEST_SECOND=$'2097152\t4194304'
 check fetch 'listing duration understated the actual length' PROBE_TEST_INSPECT_SECONDS=301
 check inspect 'inspection returned a different video' PROBE_TEST_INSPECT_ID=wrong_video
 check inspect 'rate limiting is not a per-video failure' \

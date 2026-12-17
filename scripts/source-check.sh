@@ -207,7 +207,7 @@ else
 fi
 
 fetch_sample() {
-  local id seconds counts inspected resolved_id url
+  local id seconds counts inspected resolved_id url unresolved=0
   if [[ -z "${candidates}" ]]; then
     echo "skip inspect and fetch (search returned no candidates)"
     return
@@ -218,13 +218,20 @@ fetch_sample() {
       printf 'skip fetch (%s outside %d–%d seconds)\n' "${id}" "${MIN_SECONDS}" "${MAX_SECONDS}"
       continue
     fi
-    # Flat search can list a video unavailable to this runner. Only skip
-    # explicit per-video restrictions, never a timeout or a failed transfer.
+    # Search listings can contain videos the runner cannot resolve. Keep
+    # the error visible and require a successful inspection before fetching.
+    # Timeouts, HTTP refusals and rate limits still fail immediately.
     url="https://www.youtube.com/watch?v=${id}"
     if ! inspected="$(run_probe youtube-inspect "${url}")"; then
-      if grep -Eq '^Error: source resolver exited unsuccessfully: (the video is unavailable or private|YouTube requires sign-in or verification|no supported audio format is available)$' "${PROBE_STDERR}"; then
-        echo "skip inspect (${id} unavailable to this runner)"
+      if grep -Fxq \
+        -e 'Error: source resolver exited unsuccessfully: the video is unavailable or private' \
+        -e 'Error: source resolver exited unsuccessfully: YouTube requires sign-in or verification' \
+        -e 'Error: source resolver exited unsuccessfully: no supported audio format is available' \
+        -e 'Error: source resolver exited unsuccessfully: yt-dlp could not resolve the requested media' \
+        "${PROBE_STDERR}"; then
+        echo "skip inspect (could not resolve ${id})"
         report_stderr
+        unresolved=$((unresolved + 1))
         continue
       fi
       fail "inspect: the probe exited non-zero"
@@ -255,6 +262,9 @@ fetch_sample() {
       return 0
     fi
   done <<<"${candidates}"
+  if ((unresolved > 0)); then
+    echo "${unresolved} eligible video(s) could not be resolved during inspection." >&2
+  fi
   fail "fetch: no ${MIN_SECONDS}–${MAX_SECONDS} second result could exercise ${MUST_REACH} bytes of delivery"
 }
 
