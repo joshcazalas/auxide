@@ -578,3 +578,23 @@ fn rejects_header_injection() {
     let headers = BTreeMap::from([("X-Test".to_owned(), "ok\r\nevil: true".to_owned())]);
     assert!(convert_headers(&headers).is_err());
 }
+
+#[tokio::test]
+async fn a_permanent_read_failure_after_decoding_is_not_a_clean_end() {
+    let fixture = include_bytes!("../../../tests/fixtures/tone.webm");
+    let server = origin(
+        Arc::new(fixture.to_vec()),
+        vec![
+            Reply::Short(2400),
+            Reply::Refuse(403),
+            Reply::Refuse(403),
+            Reply::Refuse(403),
+            Reply::Refuse(403),
+        ],
+    )
+    .await;
+    let result = pipeline(&server.url)
+        .probe(&request(&server.url).track, 250)
+        .await;
+    assert!(result.unwrap_err().to_string().contains("interrupted"));
+}

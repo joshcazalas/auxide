@@ -2,7 +2,10 @@ mod http;
 
 use std::{
     io::{ErrorKind as IoErrorKind, Read, Result as IoResult, Seek, SeekFrom},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -89,30 +92,40 @@ impl AudioPipeline {
     /// Returns an error when the source cannot be refreshed, supplies invalid headers, or selects
     /// a protocol outside Auxide's allowlist, or the audio cannot be parsed in time.
     pub async fn prepare(&self, track: &TrackMetadata) -> Result<Input> {
+        Ok(self.prepare_tracked(track).await?.0)
+    }
+
+    pub(crate) async fn prepare_tracked(
+        &self,
+        track: &TrackMetadata,
+    ) -> Result<(Input, StreamHealth)> {
         let cancellation = CancellationToken::new();
         let guard = cancellation.clone().drop_guard();
-        let input = self.prepare_bounded(track, cancellation).await?;
-        // A successful input belongs to playback now. A skipped or timed-out
-        // preparation instead cancels its network reads, including the ones
-        // owned by the blocking parser task.
+        let prepared = self.prepare_bounded(track, cancellation).await?;
         guard.disarm();
-        Ok(input)
+        Ok(prepared)
     }
 
     async fn prepare_bounded(
         &self,
         track: &TrackMetadata,
         cancellation: CancellationToken,
-    ) -> Result<Input> {
-        time::timeout(PREPARE_TIMEOUT, self.prepare_input(track, cancellation))
-            .await
-            .context("audio preparation timed out")?
+    ) -> Result<(Input, StreamHealth)> {
+        let health = StreamHealth::default();
+        let input = time::timeout(
+            PREPARE_TIMEOUT,
+            self.prepare_input(track, cancellation, health.clone()),
+        )
+        .await
+        .context("audio preparation timed out")??;
+        Ok((input, health))
     }
 
     async fn prepare_input(
         &self,
         track: &TrackMetadata,
         cancellation: CancellationToken,
+        health: StreamHealth,
     ) -> Result<Input> {
         let audio = self.resolver.resolve(track).await?;
         let input = match audio.protocol.as_deref() {
@@ -136,6 +149,7 @@ impl AudioPipeline {
             LiveInput::Raw(AudioStream {
                 input: Box::new(SequentialInput {
                     inner: stream.input,
+                    health,
                     cancellation,
                 }),
             }),
@@ -160,9 +174,10 @@ impl AudioPipeline {
         }
         let cancellation = CancellationToken::new();
         let _guard = cancellation.clone().drop_guard();
-        let input = self.prepare_bounded(track, cancellation.clone()).await?;
-        let decoding =
-            tokio::task::spawn_blocking(move || decode_sample(input, packets, &cancellation));
+        let (input, health) = self.prepare_bounded(track, cancellation.clone()).await?;
+        let decoding = tokio::task::spawn_blocking(move || {
+            decode_sample(input, packets, &cancellation, &health)
+        });
         time::timeout(PROBE_TIMEOUT, decoding)
             .await
             .context("audio probe timed out")?
@@ -207,9 +222,25 @@ pub struct AudioProbe {
     pub reached_end: bool,
 }
 
+/// A transport error may reach the parser as EOF and Songbird as a normal end.
+/// Record it below the parser, where an ordinary end is still a zero-byte read.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StreamHealth(Arc<AtomicBool>);
+
+impl StreamHealth {
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if self.0.load(Ordering::Acquire) {
+            Err("the audio download was interrupted".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// Also checks cancellation during parsing HLS inputs, whose network reads are
 /// owned by Songbird. The client's read timeout bounds an in-flight HLS read.
 struct SequentialInput {
+    health: StreamHealth,
     inner: Box<dyn MediaSource>,
     cancellation: CancellationToken,
 }
@@ -219,7 +250,11 @@ impl Read for SequentialInput {
         if self.cancellation.is_cancelled() {
             return Err(IoErrorKind::ConnectionAborted.into());
         }
-        self.inner.read(buffer)
+        self.inner.read(buffer).inspect_err(|error| {
+            if error.kind() != IoErrorKind::Interrupted {
+                self.health.0.store(true, Ordering::Release);
+            }
+        })
     }
 }
 
@@ -242,6 +277,7 @@ fn decode_sample(
     mut input: Input,
     wanted: u32,
     cancellation: &CancellationToken,
+    health: &StreamHealth,
 ) -> Result<AudioProbe> {
     let parsed = input.parsed_mut().context("audio was not prepared")?;
     let mut probe = AudioProbe {
@@ -258,6 +294,7 @@ fn decode_sample(
             Err(symphonia::core::errors::Error::IoError(error))
                 if error.kind() == IoErrorKind::UnexpectedEof =>
             {
+                health.check().map_err(anyhow::Error::msg)?;
                 probe.reached_end = true;
                 break;
             }

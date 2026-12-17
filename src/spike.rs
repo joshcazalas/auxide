@@ -22,7 +22,7 @@ use tokio::{sync::oneshot, task::JoinHandle, time};
 use url::Url;
 
 use crate::{
-    audio::AudioPipeline,
+    audio::{AudioPipeline, StreamHealth},
     config::Config,
     source::{SourceResolver, YouTubeResolver},
 };
@@ -55,6 +55,7 @@ impl EventHandler for ReadyHandler {
 
 #[derive(Debug)]
 struct TrackFinished {
+    health: StreamHealth,
     finished: tokio::sync::Mutex<Option<oneshot::Sender<Result<(), String>>>>,
 }
 
@@ -65,7 +66,7 @@ impl VoiceEventHandler for TrackFinished {
             match *tracks {
                 [(state, _)] => match &state.playing {
                     PlayMode::Errored(error) => Err(format!("{error}")),
-                    _ => Ok(()),
+                    _ => self.health.check(),
                 },
                 _ => Err("Songbird returned an unexpected track count".to_owned()),
             }
@@ -161,7 +162,7 @@ async fn run_after_gateway_ready(
     config: &Config,
     guild_id: GuildId,
     channel_id: ChannelId,
-    input: Input,
+    prepared: (Input, StreamHealth),
     voice: Arc<Songbird>,
     ready: oneshot::Receiver<()>,
     client_task: &mut ClientTask,
@@ -198,6 +199,7 @@ async fn run_after_gateway_ready(
         "voice connection established"
     );
 
+    let (input, health) = prepared;
     let handle = call.lock().await.play_only_input(input);
     // The spike is the control case for the acceptance gate, so it has to be
     // as loud as the bot proper rather than a different reference point.
@@ -209,6 +211,7 @@ async fn run_after_gateway_ready(
         .add_event(
             Event::Track(TrackEvent::End),
             TrackFinished {
+                health,
                 finished: tokio::sync::Mutex::new(Some(finished_tx)),
             },
         )
@@ -243,7 +246,7 @@ async fn run_after_gateway_ready(
     result
 }
 
-async fn prepare_input(config: &Config, source: VoiceSpikeSource) -> Result<Input> {
+async fn prepare_input(config: &Config, source: VoiceSpikeSource) -> Result<(Input, StreamHealth)> {
     match source {
         VoiceSpikeSource::File(path) => {
             let path = tokio::fs::canonicalize(&path).await.with_context(|| {
@@ -258,7 +261,7 @@ async fn prepare_input(config: &Config, source: VoiceSpikeSource) -> Result<Inpu
                     path.display()
                 );
             }
-            Ok(File::new(path).into())
+            Ok((File::new(path).into(), StreamHealth::default()))
         }
         VoiceSpikeSource::YouTube(url) => {
             let resolver = Arc::new(YouTubeResolver::new(
@@ -273,7 +276,7 @@ async fn prepare_input(config: &Config, source: VoiceSpikeSource) -> Result<Inpu
                 "YouTube source inspected"
             );
             AudioPipeline::new(resolver, config.playback.output_volume)?
-                .prepare(&metadata)
+                .prepare_tracked(&metadata)
                 .await
         }
     }
