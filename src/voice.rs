@@ -299,16 +299,8 @@ impl VoiceGateway for SongbirdGateway {
         let (prepared, health): (Input, StreamHealth) = prepared.take();
         let cancel = health.cancel_on_drop();
         let call = self.connect(channel_id).await?;
-        let handle = call.lock().await.play_only_input(prepared);
-        if let Err(error) = handle.set_volume(volume) {
-            tracing::warn!(%error, guild_id = self.guild_id, "failed to set playback volume");
-        }
-        if let Err(error) =
-            handle.add_event(Event::Track(TrackEvent::End), EndedEvent { health, ended })
-        {
-            let _ = handle.stop();
-            return Err(VoiceError::Play(full_cause(&error)));
-        }
+        let track = playback_track(prepared, volume, EndedEvent { health, ended });
+        let handle = call.lock().await.play_only(track);
         *self.active.lock().await = Some((handle, cancel));
         Ok(())
     }
@@ -340,6 +332,20 @@ impl VoiceGateway for SongbirdGateway {
             tracing::debug!(%error, guild_id = self.guild_id, "voice session was already absent");
         }
     }
+}
+
+/// Set both volume and completion handling before the first mixer tick.
+pub(crate) fn playback_track(
+    input: Input,
+    volume: f32,
+    ended: impl VoiceEventHandler + 'static,
+) -> songbird::tracks::Track {
+    let mut track = songbird::tracks::Track::new(input).volume(volume);
+    track.events.add_event(
+        songbird::events::EventData::new(Event::Track(TrackEvent::End), ended),
+        std::time::Duration::ZERO,
+    );
+    track
 }
 
 /// Bridges Songbird's completion event onto [`TrackEnded`].
@@ -394,6 +400,21 @@ mod tests {
         async fn ended(&self, result: Result<(), String>) {
             self.0.send(result).unwrap();
         }
+    }
+
+    #[test]
+    fn low_volume_is_applied_before_submitting_to_the_mixer() {
+        let (sent, _received) = tokio::sync::mpsc::unbounded_channel();
+        let handler = super::EndedEvent {
+            health: super::StreamHealth::default(),
+            ended: Arc::new(Finished(sent)),
+        };
+        let track = super::playback_track(
+            songbird::input::Input::from(Vec::<u8>::new()),
+            0.01,
+            handler,
+        );
+        assert!((track.volume - 0.01).abs() < f32::EPSILON);
     }
 
     #[tokio::test]
