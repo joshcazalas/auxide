@@ -31,11 +31,18 @@ if [[ "${command}" == "${PROBE_TEST_FAIL}" ]]; then
 fi
 
 case "${command}" in
-youtube-search|youtube-inspect)
+youtube-search)
   printf 'abcdefghijk\t%s\tA playable track\n' "${PROBE_TEST_SECONDS:-210}"
-  if [[ "${command}" == youtube-search && -n "${PROBE_TEST_SECOND:-}" ]]; then
+  if [[ -n "${PROBE_TEST_SECOND:-}" ]]; then
     printf 'other_video\t180\tAnother track\n'
   fi
+  ;;
+youtube-inspect)
+  if [[ "$1" == *'=abcdefghijk' && -n "${PROBE_TEST_REFUSAL:-}" ]]; then
+    echo "Error: source resolver exited unsuccessfully: ${PROBE_TEST_REFUSAL}" >&2
+    exit 1
+  fi
+  printf '%s\t%s\tA playable track\n' "${PROBE_TEST_INSPECT_ID:-${1##*=}}" "${PROBE_TEST_INSPECT_SECONDS:-210}"
   ;;
 youtube-playlist)
   printf 'A playlist: 2 playable\nabcdefghijk\t60\tFirst track\nother_video\t30\tSecond track\n'
@@ -103,6 +110,14 @@ check() {
 }
 
 check pass 'delivered sample and decoded whole song'
+check pass 'a restricted listing can be skipped before delivery' \
+  PROBE_TEST_REFUSAL='YouTube requires sign-in or verification' PROBE_TEST_SECOND=$'2097152\t4194304' \
+  PROBE_TEST_ID=other_video PROBE_TEST_DECODE=$'other_video\t9000\t8640000\ttrue'
+check fetch 'no accessible video' PROBE_TEST_REFUSAL='no supported audio format is available'
+check fetch 'listing duration understated the actual length' PROBE_TEST_INSPECT_SECONDS=301
+check inspect 'inspection returned a different video' PROBE_TEST_INSPECT_ID=wrong_video
+check inspect 'rate limiting is not a per-video failure' \
+  PROBE_TEST_REFUSAL='YouTube is rate limiting requests (HTTP 429)' PROBE_TEST_SECOND=$'2097152\t4194304'
 check pass 'shortest eligible song' PROBE_TEST_SECONDS=120
 check pass 'longest eligible song' PROBE_TEST_SECONDS=300
 check fetch 'only a short clip' PROBE_TEST_SECONDS=119

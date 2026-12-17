@@ -126,8 +126,10 @@ if you previously configured a provider image.
 
 [Source drift](https://github.com/joshcazalas/auxide/actions/workflows/source-drift.yml)
 runs `./scripts/source-check.sh` on `main` every Friday at 8:17 a.m. Central.
-It checks YouTube search, track metadata, playlists and audio delivery. It selects a
-2–5 minute search result that passes the delivery check and decodes it to the end.
+It checks YouTube search, track metadata, playlists and audio delivery. Search and
+autocomplete read the video listings. YouTube can still refuse a listed track when
+Auxide requests its audio. The probe inspects candidates until it finds an available
+2–5 minute video, checks delivery and decodes it to the end.
 Hitting the 30,000-packet cap before the end or ending more than two seconds early
 fails the check.
 The workflow uses the bot's default 20-second resolver deadline. If a lookup
