@@ -14,7 +14,7 @@ use serenity::{
     client::{Context, EventHandler},
 };
 use songbird::{
-    Event, EventContext, EventHandler as VoiceEventHandler, SerenityInit, Songbird, TrackEvent,
+    Event, EventContext, EventHandler as VoiceEventHandler, SerenityInit, Songbird,
     input::{File, Input},
     tracks::PlayMode,
 };
@@ -201,22 +201,16 @@ async fn run_after_gateway_ready(
 
     let (input, health) = prepared;
     let _cancel = health.cancel_on_drop();
-    let handle = call.lock().await.play_only_input(input);
-    // The spike is the control case for the acceptance gate, so it has to be
-    // as loud as the bot proper rather than a different reference point.
-    handle
-        .set_volume(config.playback.output_volume)
-        .context("failed to set playback volume")?;
     let (finished_tx, finished_rx) = oneshot::channel();
-    handle
-        .add_event(
-            Event::Track(TrackEvent::End),
-            TrackFinished {
-                health,
-                finished: tokio::sync::Mutex::new(Some(finished_tx)),
-            },
-        )
-        .context("failed to subscribe to track completion")?;
+    let track = crate::voice::playback_track(
+        input,
+        config.playback.output_volume,
+        TrackFinished {
+            health,
+            finished: tokio::sync::Mutex::new(Some(finished_tx)),
+        },
+    );
+    let handle = call.lock().await.play_only(track);
 
     let playback_timeout = Duration::from_secs(config.playback.max_track_duration_seconds)
         .saturating_add(PLAYBACK_GRACE);
