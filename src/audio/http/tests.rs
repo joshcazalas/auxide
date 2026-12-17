@@ -18,6 +18,8 @@ enum Reply {
     Short(usize),
     /// Refuse, with a status. An answer, however unwelcome.
     Refuse(u16),
+    /// Redirect to another path on the loopback server, outside the media CDN.
+    Redirect,
     /// Answer nothing at all and hang up, the way a dropped connection does.
     Drop,
 }
@@ -63,6 +65,13 @@ async fn origin(body: Arc<Vec<u8>>, replies: Vec<Reply>) -> Origin {
             let start = usize::try_from(start).unwrap();
             let asked = usize::try_from(end).unwrap().min(total - 1) - start + 1;
             let served = match reply {
+                Reply::Redirect => {
+                    socket
+                        .write_all(b"HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                    continue;
+                }
                 Reply::Refuse(status) => {
                     let refusal = format!(
                         "HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -298,6 +307,20 @@ async fn play(request: &ChunkedHttpRequest) -> Vec<u8> {
         .await
         .expect("the stream must reach the end of the resource");
     played
+}
+
+#[tokio::test]
+async fn the_media_client_rejects_redirects_outside_the_cdn() {
+    let origin = origin(media(128), vec![Reply::Redirect, Reply::Full]).await;
+    let error = pipeline(&origin.url)
+        .http
+        .get(&origin.url)
+        .header(RANGE, "bytes=0-127")
+        .send()
+        .await
+        .unwrap_err();
+    assert!(error.is_redirect());
+    assert_eq!(*origin.ranges.lock().unwrap(), [(0, 127)]);
 }
 
 #[tokio::test]
