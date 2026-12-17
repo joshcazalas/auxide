@@ -493,3 +493,24 @@ async fn stop_scheduling_replies_are_visible_and_plain_stop_still_disconnects() 
     );
     cancellation.cancel();
 }
+
+#[tokio::test]
+async fn fair_queue_is_visible_on_the_queue_card() {
+    let (fake, cancellation, _token) = start(FakeVoice::new()).await;
+    command_reply(
+        &fake,
+        "play",
+        vec![string_option("query", "https://youtu.be/aaa")],
+    )
+    .await;
+    let reply = command_reply(&fake, "fairqueue", vec![string_option("mode", "on")]).await;
+    assert!(
+        reply["content"]
+            .as_str()
+            .unwrap()
+            .contains("fair queueing on")
+    );
+    let queue = command_reply(&fake, "queue", vec![]).await;
+    assert_eq!(queue["embeds"][0]["footer"]["text"], "Fair queue: on");
+    cancellation.cancel();
+}

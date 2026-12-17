@@ -55,7 +55,16 @@ const HELP_GROUPS: [(&str, &[&str]); 4] = [
     (
         "The queue",
         &[
-            "queue", "clear", "remove", "move", "shuffle", "repeat", "history", "export", "import",
+            "queue",
+            "clear",
+            "remove",
+            "move",
+            "fairqueue",
+            "shuffle",
+            "repeat",
+            "history",
+            "export",
+            "import",
         ],
     ),
     ("The voice channel", &["join", "leave", "stop"]),
@@ -209,6 +218,33 @@ fn playing_commands() -> Vec<CreateCommand> {
     ]
 }
 
+fn stop_command() -> CreateCommand {
+    CreateCommand::new("stop")
+        .description("Clear the queue and disconnect now, or choose one scheduling option")
+        .add_option(
+            CreateCommandOption::new(
+                CommandOptionType::String,
+                "after",
+                "Stop when this track finishes, fails, or is skipped",
+            )
+            .add_string_choice("Current track", "current"),
+        )
+        .add_option(
+            CreateCommandOption::new(
+                CommandOptionType::Integer,
+                "minutes",
+                "Stop in this many minutes, including time paused",
+            )
+            .min_int_value(1)
+            .max_int_value(1440),
+        )
+        .add_option(CreateCommandOption::new(
+            CommandOptionType::Boolean,
+            "cancel",
+            "Choose True to cancel the scheduled stop",
+        ))
+}
+
 /// Commands about the queue behind it.
 fn queue_commands() -> Vec<CreateCommand> {
     vec![
@@ -243,30 +279,19 @@ fn queue_commands() -> Vec<CreateCommand> {
         CreateCommand::new("join")
             .description("Come into your voice channel, and pick up any queue"),
         CreateCommand::new("leave").description("Leave the voice channel, and keep the queue"),
-        CreateCommand::new("stop")
-            .description("Clear the queue and disconnect now, or choose one scheduling option")
+        stop_command(),
+        CreateCommand::new("fairqueue")
+            .description("Let listeners take turns with their waiting tracks")
             .add_option(
                 CreateCommandOption::new(
                     CommandOptionType::String,
-                    "after",
-                    "Stop when this track finishes, fails, or is skipped",
+                    "mode",
+                    "Take turns or keep the displayed order",
                 )
-                .add_string_choice("Current track", "current"),
-            )
-            .add_option(
-                CreateCommandOption::new(
-                    CommandOptionType::Integer,
-                    "minutes",
-                    "Stop in this many minutes, including time paused",
-                )
-                .min_int_value(1)
-                .max_int_value(1440),
-            )
-            .add_option(CreateCommandOption::new(
-                CommandOptionType::Boolean,
-                "cancel",
-                "Choose True to cancel the scheduled stop",
-            )),
+                .required(true)
+                .add_string_choice("on", "on")
+                .add_string_choice("off", "off"),
+            ),
         CreateCommand::new("shuffle")
             .description("Play the queue in random order, or reorder it once")
             .add_option(
