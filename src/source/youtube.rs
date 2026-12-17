@@ -305,7 +305,8 @@ impl YouTubeResolver {
             .ok_or_else(|| {
                 SourceError::InvalidResponse("track has no finite positive duration".to_owned())
             })?;
-        let duration = Duration::from_secs_f64(duration);
+        let duration =
+            Duration::try_from_secs_f64(duration).map_err(|_| SourceError::DurationLimit)?;
         if duration > self.max_duration {
             return Err(SourceError::DurationLimit);
         }
@@ -734,6 +735,16 @@ mod tests {
                 Err(SourceError::InvalidRequest(_))
             ));
         }
+    }
+
+    #[test]
+    fn a_finite_duration_beyond_the_timestamp_range_is_rejected() {
+        let mut huge = entry("huge", 120, false);
+        huge.duration = Some(1e30);
+        assert!(matches!(
+            resolver(300).metadata(&huge),
+            Err(SourceError::DurationLimit)
+        ));
     }
 
     #[test]
