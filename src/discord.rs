@@ -850,7 +850,7 @@ impl BotRuntime {
 
     async fn play(
         &self,
-        _ctx: &Context,
+        ctx: &Context,
         command: &CommandInteraction,
         authorization: Authorization,
     ) -> Result<InteractionReply> {
@@ -863,6 +863,7 @@ impl BotRuntime {
             let result = self.resolver.playlist(&url).await;
             self.observability.record_source_resolution(result.is_ok());
             if let Some(playlist) = result? {
+                authorization.confirm_voice(ctx, voice_channel_id)?;
                 return self
                     .enqueue_playlist(&authorization, voice_channel_id, &url, playlist)
                     .await
@@ -872,6 +873,7 @@ impl BotRuntime {
             let result = self.resolver.inspect(&url).await;
             self.observability.record_source_resolution(result.is_ok());
             let track = result?;
+            authorization.confirm_voice(ctx, voice_channel_id)?;
             return self
                 .enqueue_track(&authorization, voice_channel_id, track)
                 .await
@@ -1072,7 +1074,7 @@ impl BotRuntime {
     /// Queues everything in a file `/export` made.
     async fn import(
         &self,
-        _ctx: &Context,
+        ctx: &Context,
         command: &CommandInteraction,
         authorization: Authorization,
     ) -> Result<InteractionReply> {
@@ -1110,6 +1112,7 @@ impl BotRuntime {
             bail!("that file has no tracks in it");
         }
 
+        authorization.confirm_voice(ctx, voice_channel_id)?;
         let bulk = authorization
             .session
             .player
@@ -1620,6 +1623,16 @@ struct Authorization {
     user_id: u64,
     voice_channel_id: Option<u64>,
     session: GuildSession,
+}
+
+impl Authorization {
+    fn confirm_voice(&self, ctx: &Context, expected: u64) -> Result<()> {
+        let current = requester_voice_channel(ctx, self.guild_id, UserId::new(self.user_id));
+        if current != Some(expected) {
+            bail!("your voice channel changed while the request was loading. Please try again");
+        }
+        Ok(())
+    }
 }
 
 fn mode_option(command: &CommandInteraction) -> Option<&str> {

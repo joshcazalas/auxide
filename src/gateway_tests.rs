@@ -22,7 +22,10 @@ use crate::{
 };
 
 /// A source that answers from memory, so no test reaches yt-dlp.
-struct StubSource;
+#[derive(Default)]
+struct StubSource {
+    lookup: Option<Arc<tokio::sync::Barrier>>,
+}
 
 impl StubSource {
     fn track(id: &str, title: &str) -> TrackMetadata {
@@ -47,6 +50,10 @@ impl SourceResolver for StubSource {
     }
 
     async fn inspect(&self, url: &Url) -> Result<TrackMetadata, SourceError> {
+        if let Some(gate) = &self.lookup {
+            gate.wait().await;
+            gate.wait().await;
+        }
         if url.as_str().contains("broken") {
             return Err(SourceError::LiveStream);
         }
@@ -86,12 +93,19 @@ listen_address = "127.0.0.1:0"
 
 /// Starts the real runtime against the fake, and hands back both.
 async fn start(voice: FakeVoice) -> (Arc<FakeDiscord>, CancellationToken, tempfile::NamedTempFile) {
+    start_with_source(voice, StubSource::default()).await
+}
+
+async fn start_with_source(
+    voice: FakeVoice,
+    source: StubSource,
+) -> (Arc<FakeDiscord>, CancellationToken, tempfile::NamedTempFile) {
     let mut token = tempfile::NamedTempFile::new().expect("a token file");
     std::io::Write::write_all(&mut token, b"not-a-real-token").expect("the token is written");
     let fake = FakeDiscord::start().await.expect("the fake Discord starts");
     let cancellation = CancellationToken::new();
     let overrides = Overrides {
-        source: Some(Arc::new(StubSource)),
+        source: Some(Arc::new(source)),
         voice: Some(Arc::new(voice)),
         api_base: Some(fake.api_base.clone()),
     };
@@ -248,4 +262,54 @@ async fn a_lookup_never_answers_the_room() {
 
     cancellation.cancel();
     time::sleep(Duration::from_millis(50)).await;
+}
+
+#[tokio::test]
+async fn leaving_during_a_lookup_does_not_start_playback_in_the_old_room() {
+    use crate::fake_discord::{GUILD_ID, REQUESTER_ID};
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    let voice = FakeVoice::new();
+    let (fake, cancel, _token) = start_with_source(
+        voice.clone(),
+        StubSource {
+            lookup: Some(gate.clone()),
+        },
+    )
+    .await;
+    let started = fake.requests().len();
+    fake.dispatch(
+        "INTERACTION_CREATE",
+        fake.command(
+            "play",
+            vec![string_option(
+                "query",
+                "https://www.youtube.com/watch?v=abcdefghijk",
+            )],
+        ),
+    );
+    time::timeout(Duration::from_secs(5), gate.wait())
+        .await
+        .unwrap();
+    fake.dispatch("VOICE_STATE_UPDATE",serde_json::json!({
+        "guild_id":GUILD_ID.to_string(), "channel_id":null, "user_id":REQUESTER_ID.to_string(), "session_id":"requester-session",
+        "deaf":false,"mute":false,"self_deaf":false,"self_mute":false,"self_video":false,"suppress":false,"request_to_speak_timestamp":null
+    }));
+    // A subsequent lookup confirms the gateway processed the departure.
+    let mut lookup = fake.command("queue", vec![]);
+    lookup["id"] = "501".into();
+    lookup["token"] = "lookup-token".into();
+    fake.dispatch("INTERACTION_CREATE", lookup);
+    fake.settle(started + 3).await.unwrap();
+    time::timeout(Duration::from_secs(5), gate.wait())
+        .await
+        .unwrap();
+    fake.settle(started + 5).await.unwrap();
+    assert!(fake.requests_since(started).iter().any(|r| {
+        r.is_ephemeral()
+            && r.body["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("voice channel changed"))
+    }));
+    assert_eq!(voice.actions(), Vec::<VoiceAction>::new());
+    cancel.cancel();
 }
