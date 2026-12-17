@@ -423,8 +423,18 @@ impl GuildPlayer {
                 }
                 let _ = reply.send(result);
             }
-            PlayerCommand::Move { from, to, reply } => {
-                let _ = reply.send(self.move_track(from, to));
+            PlayerCommand::Move {
+                from,
+                to,
+                channel,
+                reply,
+            } => {
+                let result = if self.voice_channel_id == Some(channel) {
+                    self.move_track(from, to)
+                } else {
+                    Err(PlayerError::NotConnected)
+                };
+                let _ = reply.send(result);
             }
             PlayerCommand::RemoveRange { from, to, reply } => {
                 let _ = reply.send(self.remove_range(from, to));

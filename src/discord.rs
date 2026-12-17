@@ -1230,7 +1230,14 @@ impl BotRuntime {
                 .context("both waiting positions are required")
         };
         let (from, to) = (position("from")?, position("to")?);
-        let snapshot = authorization.session.player.move_track(from, to).await?;
+        let channel = authorization
+            .voice_channel_id
+            .context("join Auxide's voice channel")?;
+        let snapshot = authorization
+            .session
+            .player
+            .move_track(from, to, channel)
+            .await?;
         let title = single_line(&snapshot.pending[to - 1].track.title, 150);
         let note = if snapshot.shuffle {
             " Shuffle is on, so playback order is random."
