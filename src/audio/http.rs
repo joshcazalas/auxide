@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     io::{Error as IoError, ErrorKind as IoErrorKind, Result as IoResult, SeekFrom},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::{Context as TaskContext, Poll},
     time::Duration,
 };
@@ -187,18 +187,22 @@ impl ChunkedHttpRequest {
 
     /// Streams the resource from `offset`, one [`CHUNK_SPAN`] request at a time.
     ///
-    /// The total length comes from the first response's `Content-Range` rather
-    /// than from the caller, so it is whatever the origin actually serves.
-    fn body(&self, start: u64) -> impl Stream<Item = IoResult<Bytes>> + Send + Sync + use<> {
+    /// Remember the first stated length across retries of the same stream.
+    fn body(
+        &self,
+        start: u64,
+        length: Arc<OnceLock<u64>>,
+    ) -> impl Stream<Item = IoResult<Bytes>> + Send + Sync + use<> {
         let request = self.clone();
 
         stream::try_unfold(
             BodyState::Range {
                 position: start,
-                total: None,
+                total: length.get().copied(),
             },
             move |mut state| {
                 let request = request.clone();
+                let length = Arc::clone(&length);
                 async move {
                     loop {
                         match &mut state {
@@ -245,7 +249,12 @@ impl ChunkedHttpRequest {
                                         total: stated,
                                     } => {
                                         *position += bytes.len() as u64;
-                                        *total = stated.or(*total);
+                                        if let Some(size) = stated {
+                                            if *length.get_or_init(|| size) != size {
+                                                return Err(IoError::new(IoErrorKind::InvalidData, "media length changed during playback"));
+                                            }
+                                            *total = Some(size);
+                                        }
                                         return Ok(Some((bytes, state)));
                                     }
                                 }
@@ -397,8 +406,13 @@ impl ChunkedHttpRequest {
     /// refuses every real chunk, so it reported success and left the failure to
     /// surface later as a container that would not parse.
     fn open(&self, offset: u64) -> ChunkedHttpStream {
+        self.open_with_length(offset, Arc::default())
+    }
+
+    fn open_with_length(&self, offset: u64, length: Arc<OnceLock<u64>>) -> ChunkedHttpStream {
         ChunkedHttpStream {
-            stream: Box::pin(StreamReader::new(self.body(offset))),
+            stream: Box::pin(StreamReader::new(self.body(offset, Arc::clone(&length)))),
+            length,
             request: self.clone(),
             start: offset,
             refreshes: 0,
@@ -466,6 +480,7 @@ fn content_range(headers: &HeaderMap) -> Option<(u64, u64, Option<u64>)> {
 
 struct ChunkedHttpStream {
     stream: Pin<Box<dyn AsyncRead + Send + Sync>>,
+    length: Arc<OnceLock<u64>>,
     request: ChunkedHttpRequest,
     /// Offset in the resource this stream was opened at.
     start: u64,
@@ -582,7 +597,13 @@ impl ChunkedHttpStream {
         request.url = audio.stream_url.to_string();
         request.headers = convert_headers(&audio.headers)
             .map_err(|error| AudioStreamError::Fail(error.into()))?;
-        let mut resumed = request.open(offset);
+        // Resuming at byte zero can select another encoding. A nonzero
+        // resume must still reach the end promised by the original URL.
+        let mut resumed = if offset == 0 {
+            request.open(0)
+        } else {
+            request.open_with_length(offset, Arc::clone(&self.length))
+        };
         resumed.refreshes = refreshes;
         Ok(Box::new(resumed) as Box<dyn AsyncMediaSource>)
     }

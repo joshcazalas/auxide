@@ -214,6 +214,29 @@ async fn refreshed_urls_only_resume_a_matching_format() {
     assert_eq!(origin.ranges.lock().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn refresh_preserves_the_known_end_on_a_lengthless_refusal() {
+    let server = origin(
+        media(4096),
+        vec![Reply::Short(1024), Reply::Refuse(403), Reply::Refuse(416)],
+    )
+    .await;
+    let mut original = request(&server.url);
+    original.resolver = Arc::new(StaticResolver {
+        url: Url::parse(&server.url).unwrap(),
+    });
+    let mut before = original.open(0);
+    let mut bytes = Vec::new();
+    assert!(before.read_to_end(&mut bytes).await.is_err());
+    assert_eq!(bytes.len(), 1024);
+    let mut resumed = before.try_resume(1024).await.unwrap();
+    assert_eq!(
+        resumed.read_to_end(&mut bytes).await.unwrap_err().kind(),
+        IoErrorKind::UnexpectedEof
+    );
+    assert_eq!(server.ranges.lock().unwrap().last(), Some(&(1024, 4095)));
+}
+
 /// Bytes a repeat or a misordered chunk cannot hide in.
 fn media(len: usize) -> Arc<Vec<u8>> {
     let mut value = 1u32;
