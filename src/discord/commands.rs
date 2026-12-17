@@ -243,7 +243,30 @@ fn queue_commands() -> Vec<CreateCommand> {
         CreateCommand::new("join")
             .description("Come into your voice channel, and pick up any queue"),
         CreateCommand::new("leave").description("Leave the voice channel, and keep the queue"),
-        CreateCommand::new("stop").description("Clear the queue and disconnect"),
+        CreateCommand::new("stop")
+            .description("Clear the queue and disconnect now, or choose one scheduling option")
+            .add_option(
+                CreateCommandOption::new(
+                    CommandOptionType::String,
+                    "after",
+                    "Stop when this track finishes, fails, or is skipped",
+                )
+                .add_string_choice("Current track", "current"),
+            )
+            .add_option(
+                CreateCommandOption::new(
+                    CommandOptionType::Integer,
+                    "minutes",
+                    "Stop in this many minutes, including time paused",
+                )
+                .min_int_value(1)
+                .max_int_value(1440),
+            )
+            .add_option(CreateCommandOption::new(
+                CommandOptionType::Boolean,
+                "cancel",
+                "Choose True to cancel the scheduled stop",
+            )),
         CreateCommand::new("shuffle")
             .description("Play the queue in random order, or reorder it once")
             .add_option(

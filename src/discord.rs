@@ -51,7 +51,7 @@ use crate::{
     observability::{ObservabilityServer, ObservabilityState, start_observability},
     player::{
         Duplicates, Hold, Placement, PlaybackDirective, PlayerSnapshot, QueueItem, Release,
-        RepeatMode, ShuffleChange, SkipVerdict,
+        RepeatMode, ShuffleChange, SkipVerdict, StopWhen,
     },
     source::{Playlist, SourceResolver, TrackMetadata, YouTubeResolver},
     suggest::Suggestions,
@@ -626,7 +626,7 @@ impl BotRuntime {
                 guild_id.get(),
                 origin,
                 Announcement::text(format!(
-                    "Everyone left, so I have paused. I will carry on if somebody comes back, and leave in {} if nobody does.",
+                    "Everyone left, so I paused. I’ll resume if someone returns. The idle timeout is {}.",
                     idle_hold(&self.config)
                 )),
             )
@@ -802,7 +802,7 @@ impl BotRuntime {
             "skip" => self.skip(ctx, command, authorization).await,
             "join" => self.join(authorization).await,
             "leave" => self.leave(ctx, authorization).await,
-            "stop" => self.stop(ctx, authorization).await,
+            "stop" => self.stop(ctx, command, authorization).await,
             "shuffle" => self.shuffle(ctx, command, authorization).await,
             "repeat" => self.repeat(ctx, command, authorization).await,
             "now-playing" => Self::now_playing(&authorization.session).await,
@@ -1486,10 +1486,15 @@ impl BotRuntime {
             SkipVerdict::Skipped(outcome) => {
                 let skipped = outcome.skipped.context("nothing is playing to skip")?;
                 let title = single_line(&skipped.track.title, 150);
+                if outcome.transition.directive == PlaybackDirective::ScheduledStop {
+                    return Ok(InteractionReply::message(format!(
+                        "{requester} skipped **{title}**."
+                    )));
+                }
                 let next = outcome.transition.snapshot.current.as_ref().map_or_else(
                     || {
                         format!(
-                            "Nothing else is queued; leaving in {}.",
+                            "Nothing else is queued. The idle timeout is {}.",
                             idle_hold(&self.config)
                         )
                     },
@@ -1525,7 +1530,7 @@ impl BotRuntime {
         let requester = mention(authorization.user_id);
         Ok(InteractionReply::message(if paused {
             format!(
-                "{requester} paused {title}. Leaving in {} unless it resumes.",
+                "{requester} paused {title}. The idle timeout is {}.",
                 idle_hold(&self.config)
             )
         } else {
@@ -1605,13 +1610,62 @@ impl BotRuntime {
         }))
     }
 
-    async fn stop(&self, ctx: &Context, authorization: Authorization) -> Result<InteractionReply> {
+    async fn stop(
+        &self,
+        ctx: &Context,
+        command: &CommandInteraction,
+        authorization: Authorization,
+    ) -> Result<InteractionReply> {
         self.require_same_voice(ctx, &authorization).await?;
-        authorization.session.player.stop().await?;
-        Ok(InteractionReply::message(format!(
-            "{} stopped playback, cleared the queue, and disconnected.",
-            mention(authorization.user_id)
-        )))
+        let player = &authorization.session.player;
+        let requester = mention(authorization.user_id);
+        let option = match command.data.options.as_slice() {
+            [] => {
+                player.stop().await?;
+                return Ok(InteractionReply::message(format!(
+                    "{requester} stopped playback, cleared the queue, and disconnected."
+                )));
+            }
+            [one] => one,
+            _ => bail!("choose just one of after, minutes, or cancel"),
+        };
+        let (when, description) = match (option.name.as_str(), &option.value) {
+            ("after", CommandDataOptionValue::String(value)) if value == "current" => (
+                Some(StopWhen::AfterCurrent),
+                "after the current track".to_owned(),
+            ),
+            ("minutes", CommandDataOptionValue::Integer(minutes))
+                if (1..=1440).contains(minutes) =>
+            {
+                let wait = Duration::from_secs(u64::try_from(*minutes)? * 60);
+                (
+                    Some(StopWhen::At(time::Instant::now() + wait)),
+                    format!("in {minutes} min"),
+                )
+            }
+            ("cancel", CommandDataOptionValue::Boolean(true)) => (None, String::new()),
+            _ => bail!("choose after:current, minutes:1–1440, or cancel:true"),
+        };
+        let replaced = player
+            .schedule_stop(
+                authorization
+                    .voice_channel_id
+                    .context("join Auxide's voice channel")?,
+                authorization.response_channel_id,
+                when,
+            )
+            .await?;
+        let message = if when.is_none() {
+            format!("{requester} cancelled the scheduled stop.")
+        } else {
+            let verb = if replaced {
+                "replaced the scheduled stop"
+            } else {
+                "scheduled a stop"
+            };
+            format!("{requester} {verb}. I’ll clear the queue and disconnect {description}.")
+        };
+        Ok(InteractionReply::message(message))
     }
 
     async fn repeat(

@@ -54,6 +54,7 @@ pub(super) async fn playback_worker(
             // to be told it separately — a track starting later reads it from here
             // and a change to it while one plays arrives as its own directive.
             let volume = volume_scale(transition.snapshot.volume_percent);
+            let origin = transition.snapshot.text_channel_id;
 
             match transition.directive {
                 PlaybackDirective::None => {}
@@ -64,7 +65,7 @@ pub(super) async fn playback_worker(
                         let failure = WorkerFailure::Channel {
                             channel_id,
                             attempt: transition.playback_id,
-                            origin: transition.snapshot.text_channel_id,
+                            origin,
                             error: error.to_string(),
                         };
                         connected = false;
@@ -82,23 +83,21 @@ pub(super) async fn playback_worker(
                 }
                 PlaybackDirective::IdleExpired => {
                     announcer
-                        .announce(
-                            guild_id,
-                            transition.snapshot.text_channel_id,
-                            announcer.expiry_notice(),
-                        )
+                        .announce(guild_id, origin, announcer.expiry_notice())
                         .await;
                 }
-                PlaybackDirective::IdleDisconnect(hold) => {
+                PlaybackDirective::IdleDisconnect(_) | PlaybackDirective::ScheduledStop => {
                     connected = false;
                     voice.leave().await;
-                    announcer
-                        .announce(
-                            guild_id,
-                            transition.snapshot.text_channel_id,
-                            announcer.idle_disconnect_notice(hold),
-                        )
-                        .await;
+                    let notice =
+                        if let PlaybackDirective::IdleDisconnect(hold) = transition.directive {
+                            announcer.idle_disconnect_notice(hold)
+                        } else {
+                            Announcement::text(
+                                "Stopped as scheduled, cleared the queue, and disconnected.",
+                            )
+                        };
+                    announcer.announce(guild_id, origin, notice).await;
                 }
                 PlaybackDirective::Play(item) | PlaybackDirective::Replace(item) => {
                     voice.stop().await;

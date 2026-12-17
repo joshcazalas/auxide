@@ -313,7 +313,11 @@ concurrently, and run every control command. Acceptance requires:
    interrupting playback;
 6. when the queue runs out, Auxide stays connected for `playback.idle_timeout_seconds`.
    Starting another track cancels the countdown. `/stop` clears the queue and disconnects
-   immediately.
+   immediately. Use `/stop after:current` to disconnect when the song ends, fails or is
+   skipped, even on repeat. `/stop minutes:30` counts down across tracks and pauses (1–1440
+   minutes). Either replaces the previous schedule. `/stop cancel:true` cancels it. The
+   idle timeout still applies and may fire first. Leaving voice, changing voice channels
+   or restarting clears the schedule. Cancel an after-current stop before using `/play-next`.
 7. when the last listener leaves, playback pauses until someone returns. A manual `/pause`
    requires `/resume` even if listeners rejoin. Both pauses use the same idle timeout. If it
    expires, Auxide clears the queue and leaves. `/volume` changes the level for the current

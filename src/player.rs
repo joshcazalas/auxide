@@ -125,6 +125,7 @@ pub enum PlaybackDirective {
     /// as a property of one message, so a track starting later plays at it too.
     SetVolume,
     StopAndDisconnect,
+    ScheduledStop,
     Disconnect,
     /// Leave after the idle timeout. Preserve the reason for a pause even
     /// though the session has been cleared. `None` means the queue was empty.
@@ -305,8 +306,16 @@ pub struct SkipOutcome {
     pub transition: PlayerTransition,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StopWhen {
+    AfterCurrent,
+    At(Instant),
+}
+
 #[derive(Debug)]
 struct GuildPlayer {
+    /// Also keep the channel where listeners asked for the final notice.
+    scheduled_stop: Option<(StopWhen, u64)>,
     target: watch::Sender<(Option<PlaybackId>, Option<u64>)>,
     max_tracks: usize,
     playback_id: PlaybackId,
@@ -335,29 +344,26 @@ struct GuildPlayer {
 impl GuildPlayer {
     async fn run(mut self) {
         loop {
-            let command = if let Some(deadline) = self.idle_deadline {
+            let scheduled = match self.scheduled_stop {
+                Some((StopWhen::At(at), _)) => Some(at),
+                _ => None,
+            };
+            let first = self.idle_deadline.into_iter().chain(scheduled).min();
+            let command = if let Some(deadline) = first {
                 tokio::select! {
-                    command = self.receiver.recv() => command,
+                    biased;
                     () = time::sleep_until(deadline) => {
-                        // Capture the destination and cause before clearing the session.
-                        let origin = self.text_channel_id;
-                        let directive = if self.voice_channel_id.is_some() {
-                            PlaybackDirective::IdleDisconnect(self.hold)
-                        } else if !self.is_empty() {
-                            // A parked queue expires without leaving voice a second time.
-                            PlaybackDirective::IdleExpired
+                        let transition = if scheduled == Some(deadline) {
+                            self.finish_schedule()
                         } else {
-                            PlaybackDirective::None
+                            self.expire_idle()
                         };
-                        self.clear();
-                        // Only the final notice belongs to the previous session.
-                        let mut transition = self.transition(directive);
-                        transition.snapshot.text_channel_id = origin;
                         if !self.emit(transition).await {
                             break;
                         }
                         continue;
                     }
+                    command = self.receiver.recv() => command,
                 }
             } else {
                 self.receiver.recv().await
@@ -409,6 +415,14 @@ impl GuildPlayer {
                     self.emit(bulk.transition.clone()).await;
                 }
                 let _ = reply.send(result);
+            }
+            PlayerCommand::ScheduleStop {
+                channel,
+                origin,
+                when,
+                reply,
+            } => {
+                let _ = reply.send(self.schedule_stop(channel, origin, when));
             }
             PlayerCommand::Clear { reply } => {
                 let removed = self.pending.len();
@@ -539,10 +553,7 @@ impl GuildPlayer {
             PlayerCommand::VoiceMoved { from, to, reply } => {
                 if self.voice_channel_id == Some(from) {
                     if let Some(channel) = to {
-                        if channel != from {
-                            self.votes.clear();
-                        }
-                        self.voice_channel_id = Some(channel);
+                        self.take_channel(channel);
                         self.publish_target();
                     } else if let Ok(transition) = self.park() {
                         self.emit(transition).await;
@@ -600,6 +611,9 @@ impl GuildPlayer {
             if self.playback_id != expected || self.voice_channel_id != channel {
                 return Err(PlayerError::TrackChanged);
             }
+            if self.after_current() {
+                return Err(PlayerError::StoppingAfterCurrent);
+            }
             if self.current.is_some() && (self.shuffle || self.repeat == RepeatMode::Single) {
                 return Err(PlayerError::OrderConflict);
             }
@@ -633,7 +647,7 @@ impl GuildPlayer {
         self.text_channel_id = Some(item.response_channel_id);
         if self.current.is_none() {
             self.idle_deadline = None;
-            self.voice_channel_id = Some(voice_channel_id);
+            self.take_channel(voice_channel_id);
             self.playback_id = PlaybackId(Uuid::new_v4());
             self.current = Some(item.clone());
             return Ok(self.answered(PlaybackDirective::Play(item)));
@@ -709,6 +723,16 @@ impl GuildPlayer {
         })
     }
 
+    // A refill or bare join during the idle window can move us before
+    // Discord reports the move. Only the original room owns its timer.
+    fn take_channel(&mut self, channel: u64) {
+        if self.voice_channel_id != Some(channel) {
+            self.votes.clear();
+            self.scheduled_stop = None;
+        }
+        self.voice_channel_id = Some(channel);
+    }
+
     fn check_voice_channel(&self, voice_channel_id: u64) -> Result<(), PlayerError> {
         if self.current.is_some()
             && self
@@ -733,6 +757,13 @@ impl GuildPlayer {
                 transition: self.transition(PlaybackDirective::None),
             };
         };
+        if self.after_current() {
+            self.remember(skipped.clone());
+            return SkipOutcome {
+                skipped: Some(skipped),
+                transition: self.finish_schedule(),
+            };
+        }
         let directive = self
             .advance(Some(skipped.clone()), Departure::Skipped)
             .map_or(PlaybackDirective::Stop, PlaybackDirective::Replace);
@@ -740,6 +771,60 @@ impl GuildPlayer {
             skipped: Some(skipped),
             transition: self.transition(directive),
         }
+    }
+
+    fn schedule_stop(
+        &mut self,
+        channel: u64,
+        origin: u64,
+        when: Option<StopWhen>,
+    ) -> Result<bool, PlayerError> {
+        if self.voice_channel_id != Some(channel) {
+            return Err(PlayerError::NotConnected);
+        }
+        if let Some(when) = when {
+            if self.current.is_none() {
+                return Err(PlayerError::NothingPlaying);
+            }
+            return Ok(self.scheduled_stop.replace((when, origin)).is_some());
+        }
+        self.scheduled_stop
+            .take()
+            .ok_or(PlayerError::NoScheduledStop)?;
+        Ok(true)
+    }
+
+    fn after_current(&self) -> bool {
+        matches!(self.scheduled_stop, Some((StopWhen::AfterCurrent, _)))
+    }
+
+    fn finish_schedule(&mut self) -> PlayerTransition {
+        let (_, origin) = self
+            .scheduled_stop
+            .expect("only called for a scheduled stop");
+        self.clear_with_notice(PlaybackDirective::ScheduledStop, Some(origin))
+    }
+
+    fn expire_idle(&mut self) -> PlayerTransition {
+        let directive = if self.voice_channel_id.is_some() {
+            PlaybackDirective::IdleDisconnect(self.hold)
+        } else if !self.is_empty() {
+            PlaybackDirective::IdleExpired
+        } else {
+            PlaybackDirective::None
+        };
+        self.clear_with_notice(directive, self.text_channel_id)
+    }
+
+    fn clear_with_notice(
+        &mut self,
+        directive: PlaybackDirective,
+        origin: Option<u64>,
+    ) -> PlayerTransition {
+        self.clear();
+        let mut transition = self.transition(directive);
+        transition.snapshot.text_channel_id = origin;
+        transition
     }
 
     fn stop(&mut self) -> PlayerTransition {
@@ -767,6 +852,7 @@ impl GuildPlayer {
     /// Repeat and shuffle are about a particular queue, and that queue is what
     /// this throws away.
     fn clear(&mut self) {
+        self.scheduled_stop = None;
         self.playback_id = PlaybackId(Uuid::new_v4());
         self.current = None;
         self.failed_predecessor = None;
@@ -915,6 +1001,7 @@ impl GuildPlayer {
             return Err(PlayerError::NotConnected);
         }
         self.failed_predecessor = None;
+        self.scheduled_stop = None;
         // Held rather than merely stopped, so coming back knows to start the
         // current track again rather than treating it as already playing.
         if self.current.is_some() {
@@ -944,7 +1031,7 @@ impl GuildPlayer {
         let Some(current) = self.current.clone() else {
             // Nothing to play, so this is somebody asking Auxide to be present.
             // It waits exactly as long as an exhausted queue would.
-            self.voice_channel_id = Some(voice_channel_id);
+            self.take_channel(voice_channel_id);
             self.idle_deadline = Some(Instant::now() + self.idle_timeout);
             // Bare joins also need an identity. A late error must not park
             // a subsequent attempt to join the same room.
@@ -964,7 +1051,7 @@ impl GuildPlayer {
     /// or `clear`, which is why it has to say so itself.
     fn resume_held(&mut self, voice_channel_id: u64, current: QueueItem) -> PlayerTransition {
         self.playback_id = PlaybackId(Uuid::new_v4());
-        self.voice_channel_id = Some(voice_channel_id);
+        self.take_channel(voice_channel_id);
         self.hold = None;
         self.idle_deadline = None;
         self.votes.clear();
@@ -990,6 +1077,14 @@ impl GuildPlayer {
             || self.playback_id != playback_id
         {
             return self.transition(PlaybackDirective::None);
+        }
+        if self.after_current() {
+            if reason == Departure::Finished
+                && let Some(item) = self.current.take()
+            {
+                self.remember(item);
+            }
+            return self.finish_schedule();
         }
         if reason == Departure::SourceUnavailable
             || (matches!(reason, Departure::PreparationFailed { .. })
@@ -1188,6 +1283,10 @@ pub enum PlayerError {
     NotPaused,
     #[error("Auxide is not in a voice channel")]
     NotConnected,
+    #[error("there is no scheduled stop to cancel")]
+    NoScheduledStop,
+    #[error("a stop is scheduled after this track. Cancel it before using /play-next")]
+    StoppingAfterCurrent,
     #[error("Auxide is already in that voice channel")]
     AlreadyConnected,
     #[error("volume must be between 1 and {max_percent}")]
