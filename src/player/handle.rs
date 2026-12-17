@@ -24,6 +24,7 @@ pub struct GuildPlayerHandle {
     queue_session: watch::Receiver<Uuid>,
     guild_id: u64,
     commands: mpsc::Sender<PlayerCommand>,
+    connected: watch::Sender<Option<u64>>,
 }
 
 impl GuildPlayerHandle {
@@ -419,18 +420,23 @@ impl GuildPlayerHandle {
         .await
     }
 
+    /// Publish completed voice operations without waiting on the actor's
+    /// mailbox while it may be waiting to send another playback directive.
+    pub(crate) fn set_connection(&self, channel: Option<u64>) {
+        self.connected.send_replace(channel);
+    }
+
     pub(crate) async fn preparation_failed(
         &self,
         playback_id: PlaybackId,
         unavailable: bool,
-        connected: bool,
     ) -> Result<PlayerTransition, PlayerError> {
         self.request(|reply| PlayerCommand::TrackFinished {
             playback_id,
             reason: if unavailable {
                 Departure::SourceUnavailable
             } else {
-                Departure::PreparationFailed { connected }
+                Departure::PreparationFailed
             },
             reply,
         })
@@ -477,6 +483,13 @@ impl GuildPlayerHandle {
     }
 
     pub(crate) async fn voice_moved(&self, from: u64, to: Option<u64>) -> Result<(), PlayerError> {
+        self.connected.send_if_modified(|held| {
+            if *held != Some(from) {
+                return false;
+            }
+            *held = to;
+            true
+        });
         self.request(|reply| PlayerCommand::VoiceMoved { from, to, reply })
             .await
     }
@@ -518,6 +531,7 @@ pub fn spawn_guild_player(
     assert!(max_tracks > 0, "max_tracks must be positive");
     assert!(mailbox_capacity > 0, "mailbox_capacity must be positive");
     assert!(!idle_timeout.is_zero(), "idle_timeout must be positive");
+    let connected = watch::Sender::new(None);
     let (commands, receiver) = mpsc::channel(mailbox_capacity);
     let (transitions, transition_receiver) = mpsc::channel(mailbox_capacity);
     let (target, target_rx) = watch::channel((None, None));
@@ -547,10 +561,12 @@ pub fn spawn_guild_player(
         random: StdRng::seed_from_u64(shuffle_seed),
         receiver,
         transitions,
+        connected: connected.clone(),
     };
     let task = tokio::spawn(actor.run());
     (
         GuildPlayerHandle {
+            connected,
             guild_id,
             commands,
             target: target_rx,
