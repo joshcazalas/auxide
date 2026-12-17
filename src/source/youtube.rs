@@ -494,16 +494,18 @@ fn sanitize_stderr(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
     let message = if text.contains("http error 429") {
         "YouTube is rate limiting requests (HTTP 429)"
+    } else if text.contains("rate-limited by youtube") {
+        "YouTube is rate limiting this session"
     } else if text.contains("http error 403") {
         "YouTube refused the media request (HTTP 403)"
+    } else if text.contains("timed out") {
+        "the source request timed out"
     } else if text.contains("requested format is not available") {
         "no supported audio format is available"
     } else if text.contains("private video") || text.contains("video unavailable") {
         "the video is unavailable or private"
     } else if text.contains("sign in") {
         "YouTube requires sign-in or verification"
-    } else if text.contains("timed out") {
-        "the source request timed out"
     } else {
         "yt-dlp could not resolve the requested media"
     };
@@ -870,6 +872,16 @@ esac
         assert_eq!(
             sanitize_stderr(b"HTTP Error 403: forbidden (https://example.test/pot/hidden/)"),
             "YouTube refused the media request (HTTP 403)"
+        );
+        assert_eq!(
+            sanitize_stderr(
+                b"The current session has been rate-limited by YouTube for up to an hour."
+            ),
+            "YouTube is rate limiting this session"
+        );
+        assert_eq!(
+            sanitize_stderr(b"timed out; Requested format is not available"),
+            "the source request timed out"
         );
     }
 }
