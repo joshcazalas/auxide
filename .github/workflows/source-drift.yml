@@ -66,10 +66,13 @@ jobs:
           cat > probe-config.toml <<'TOML'
           [discord]
           token_file = "/dev/null"
+          TOML
 
+          # Leave the real probe on the packaged defaults. Only a resolver
+          # timeout gets a longer retry to diagnose the remaining checks.
+          cp probe-config.toml diagnostic-config.toml
+          cat >> diagnostic-config.toml <<'TOML'
           [youtube]
-          # Search resolves five results in one process. Allow a slow runner
-          # to finish so a timeout doesn't mask the delivery and decode checks.
           resolution_timeout_seconds = 60
           TOML
 
@@ -77,6 +80,7 @@ jobs:
         id: probe
         env:
           AUXIDE_CONFIG: probe-config.toml
+          AUXIDE_DIAGNOSTIC_CONFIG: diagnostic-config.toml
           AUXIDE_BIN: ${{ runner.temp }}/auxide-cache-root/bin/auxide
         run: |
           # The provider prints generated tokens on stdout. Keep only stderr.
@@ -111,7 +115,9 @@ jobs:
 
           This is expected to happen periodically and independently of anything in this repository — ADR 0001 says so.
 
-          **Which probe failed narrows it a long way.** \`inspect\`, \`search\`, or \`playlist\` means the answers about a track changed shape: yt-dlp usually needs updating, or the fields \`ENTRY_TEMPLATE\` names have moved.
+          If the resolver missed the default deadline but succeeded on the longer retry, check runner or upstream latency first. The retry lets the remaining checks continue. The run still fails because the bot would have timed out.
+
+          For other \`inspect\`, \`search\`, or \`playlist\` failures, check whether yt-dlp needs updating or the fields \`ENTRY_TEMPLATE\` names have moved.
 
           If \`fetch\` cannot find a suitable 2–5 minute result, check the search results first. For HTTP 403 on the first byte range, check the pinned yt-dlp version and any pending nixpkgs update. A stale extractor can still return valid metadata. If playback stops after the first megabyte, check the proof-of-origin token provider and \`youtube.player_clients\`.
 
