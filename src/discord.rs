@@ -626,7 +626,7 @@ impl BotRuntime {
                 guild_id.get(),
                 origin,
                 Announcement::text(format!(
-                    "Everyone left, so I have paused. I will carry on if somebody comes back, and leave in {} if nobody does.",
+                    "Everyone left, so I paused. I’ll resume if someone returns. The idle timeout is {}.",
                     idle_hold(&self.config)
                 )),
             )
@@ -1494,7 +1494,7 @@ impl BotRuntime {
                 let next = outcome.transition.snapshot.current.as_ref().map_or_else(
                     || {
                         format!(
-                            "Nothing else is queued; leaving in {}.",
+                            "Nothing else is queued. The idle timeout is {}.",
                             idle_hold(&self.config)
                         )
                     },
@@ -1530,7 +1530,7 @@ impl BotRuntime {
         let requester = mention(authorization.user_id);
         Ok(InteractionReply::message(if paused {
             format!(
-                "{requester} paused {title}. Leaving in {} unless it resumes.",
+                "{requester} paused {title}. The idle timeout is {}.",
                 idle_hold(&self.config)
             )
         } else {

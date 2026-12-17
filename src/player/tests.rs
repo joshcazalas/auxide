@@ -1620,6 +1620,40 @@ async fn a_sleep_timer_can_be_replaced_cancelled_or_expire_during_a_pause() {
 }
 
 #[tokio::test]
+async fn an_idle_refill_keeps_the_sleep_timer_only_in_its_original_room() {
+    for (join_first, channel) in [(true, 11), (false, 11), (false, 10)] {
+        let (player, _effects, _actor) =
+            spawn_guild_player(7, 8, 8, 1, Duration::from_secs(30), 50);
+        player.enqueue(item(1), 10).await.unwrap();
+        let timer = StopWhen::At(Instant::now() + Duration::from_secs(60));
+        player.schedule_stop(10, 90, Some(timer)).await.unwrap();
+        player.track_finished(playing(&player)).await.unwrap();
+        if join_first {
+            player.join(channel).await.unwrap();
+        }
+        player
+            .enqueue_all(vec![item(2), item(3)], channel)
+            .await
+            .unwrap();
+        player.voice_moved(10, Some(channel)).await.unwrap();
+        assert_eq!(
+            player
+                .schedule_stop(channel, 91, Some(StopWhen::AfterCurrent))
+                .await
+                .unwrap(),
+            channel == 10
+        );
+        let place = Placement::Next(playing(&player), Some(channel));
+        assert_eq!(
+            player
+                .enqueue_checked(item(4), channel, place, Duplicates::Warn)
+                .await,
+            Err(PlayerError::StoppingAfterCurrent)
+        );
+    }
+}
+
+#[tokio::test]
 async fn schedules_never_follow_a_move_leave_or_new_session() {
     let (player, _effects, _actor) = spawn_guild_player(7, 8, 8, 16, Duration::from_secs(30), 50);
     player
