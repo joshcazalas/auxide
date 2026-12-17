@@ -84,30 +84,32 @@ is_count() {
 }
 
 # `fetched<TAB>total`, where the length may be empty if the origin stated none.
+# Return 2 only for a complete track too short to exercise the delivery limit.
 check_reach() {
-  local what="$1" output="$2" fetched total required="${MUST_REACH}"
+  local what="$1" output="$2" fetched total
   if [[ ! "${output}" =~ ^([0-9]+)$'\t'([0-9]*)$ ]]; then
     fail "${what}: invalid byte counts, got '${output}'"
-    return
+    return 1
   fi
   IFS=$'\t' read -r fetched total <<<"${output}"
 
   if ! is_count "${fetched}"; then
     fail "${what}: invalid fetched byte count '${fetched}'"
-    return
+    return 1
   fi
   if [[ -n "${total}" ]]; then
     if ! is_count "${total}" || ((total == 0 || fetched > total)); then
       fail "${what}: inconsistent byte counts, got '${output}'"
-      return
+      return 1
     fi
-    if ((total < required)); then
-      required="${total}"
+    if ((fetched == total && total < MUST_REACH)); then
+      printf 'skip %s (complete track of only %d bytes)\n' "${what}" "${total}"
+      return 2
     fi
   fi
-  if ((fetched < required)); then
-    fail "${what}: got ${fetched} of ${required} required bytes — the track was not fully served up to the probe limit"
-    return
+  if ((fetched < MUST_REACH)); then
+    fail "${what}: got ${fetched} of ${MUST_REACH} required bytes — the track was not fully served up to the probe limit"
+    return 1
   fi
   printf 'ok   %s (%d byte(s))\n' "${what}" "${fetched}"
 }
@@ -167,7 +169,8 @@ if output="$(run_probe youtube-search "${PROBE_SEARCH}")"; then
   # one for the direct probes below. This keeps them sensitive to extraction
   # drift without confusing a challenge on one famous fixed ID for global
   # breakage.
-  IFS=$'\t' read -r reachable _ <<<"${output}"
+  candidates="${output}"
+  IFS=$'\t' read -r reachable _ <<<"${candidates}"
 else
   fail "search: the probe exited non-zero"
   report_stderr
@@ -196,15 +199,28 @@ else
   report_stderr
 fi
 
+fetch_sample() {
+  local id counts
+  while IFS=$'\t' read -r id _; do
+    [[ -n "${id}" ]] || continue
+    if ! counts="$(run_probe youtube-fetch "https://www.youtube.com/watch?v=${id}")"; then
+      fail "fetch: the probe exited non-zero"
+      report_stderr
+      return
+    fi
+    if check_reach fetch "${counts}"; then
+      reachable="${id}"
+      return
+    elif (($? != 2)); then
+      # A later success must never hide a failed or partial transfer.
+      return 0
+    fi
+  done <<<"${candidates:-}"
+  fail "fetch: no search result could exercise ${MUST_REACH} bytes of delivery"
+}
+
 echo "==> Fetching the start of a track"
-if [[ -z "${reachable:-}" ]]; then
-  fail "fetch: the search named nothing to fetch"
-elif output="$(run_probe youtube-fetch "https://www.youtube.com/watch?v=${reachable}")"; then
-  check_reach fetch "${output}"
-else
-  fail "fetch: the probe exited non-zero"
-  report_stderr
-fi
+fetch_sample
 
 echo "==> Decoding the start of a track"
 if [[ -z "${reachable:-}" ]]; then
