@@ -520,7 +520,7 @@ async fn an_external_move_changes_the_room_for_queue_operations() {
     let restarted = player.join(20).await.unwrap();
     assert_ne!(restarted.playback_id, first_attempt);
     let late = player
-        .preparation_failed(first_attempt, true, true)
+        .preparation_failed(first_attempt, true)
         .await
         .unwrap();
     assert_eq!(late.directive, PlaybackDirective::None);
@@ -1078,6 +1078,18 @@ async fn every_played_track_restarts_the_idle_countdown() {
 }
 
 #[tokio::test]
+async fn a_stop_invalidates_the_held_room_before_voice_finishes_leaving() {
+    let (player, _effects, _task) = spawn_guild_player(7, 3, 8, 1, Duration::from_secs(30), 50);
+    player.join(10).await.unwrap();
+    player.set_connection(Some(10));
+    player.stop().await.unwrap();
+    player.enqueue(item(1), 10).await.unwrap();
+    let skipped = player.skip().await.unwrap();
+    assert_eq!(skipped.transition.snapshot.voice_channel_id, None);
+    player.join(10).await.unwrap();
+}
+
+#[tokio::test]
 async fn skipping_the_last_track_holds_the_channel() {
     let (player, mut transitions, task) =
         spawn_guild_player(7, 3, 8, 1, Duration::from_secs(30), 50);
@@ -1088,6 +1100,7 @@ async fn skipping_the_last_track_holds_the_channel() {
         PlaybackDirective::Play(_)
     ));
 
+    player.set_connection(Some(10));
     let outcome = player.skip().await.unwrap();
     assert_eq!(outcome.skipped, Some(current));
     assert_eq!(outcome.transition.directive, PlaybackDirective::Stop);
@@ -1180,7 +1193,7 @@ async fn a_preparation_failure_cannot_resume_an_empty_room() {
         .unwrap();
     player.hold(Hold::Abandoned).await.unwrap();
     let next = player
-        .preparation_failed(playing(&player), false, true)
+        .preparation_failed(playing(&player), false)
         .await
         .unwrap();
     assert_eq!(next.snapshot.current, Some(item(2)));
@@ -1278,12 +1291,12 @@ async fn an_outage_preserves_requests_accepted_during_recovery() {
         .await
         .unwrap();
     player
-        .preparation_failed(playing(&player), false, true)
+        .preparation_failed(playing(&player), false)
         .await
         .unwrap();
     player.enqueue(item(3), 10).await.unwrap();
     let parked = player
-        .preparation_failed(playing(&player), false, true)
+        .preparation_failed(playing(&player), false)
         .await
         .unwrap();
     assert_eq!(parked.directive, PlaybackDirective::Disconnect);
@@ -1298,7 +1311,7 @@ async fn unavailable_resolver_parks_even_a_single_track() {
     let (player, _transitions, task) = spawn_guild_player(7, 2, 8, 1, Duration::from_secs(30), 50);
     player.enqueue(item(1), 10).await.unwrap();
     let parked = player
-        .preparation_failed(playing(&player), true, true)
+        .preparation_failed(playing(&player), true)
         .await
         .unwrap();
     assert_eq!(parked.directive, PlaybackDirective::Disconnect);
@@ -1615,7 +1628,7 @@ async fn scheduled_end_precedes_repeat_skip_and_failure_recovery() {
         let end = match event {
             "end" => player.track_finished(now).await.unwrap(),
             "skip" => player.skip().await.unwrap().transition,
-            _ => player.preparation_failed(now, true, true).await.unwrap(),
+            _ => player.preparation_failed(now, true).await.unwrap(),
         };
         assert_eq!(end.directive, PlaybackDirective::ScheduledStop);
         assert_eq!(end.snapshot.text_channel_id, Some(88));

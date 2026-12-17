@@ -1498,7 +1498,7 @@ impl BotRuntime {
             SkipVerdict::Skipped(outcome) => {
                 let skipped = outcome.skipped.context("nothing is playing to skip")?;
                 let title = single_line(&skipped.track.title, 150);
-                if outcome.transition.directive == PlaybackDirective::ScheduledStop {
+                if outcome.transition.snapshot.voice_channel_id.is_none() {
                     return Ok(InteractionReply::message(format!(
                         "{requester} skipped **{title}**."
                     )));

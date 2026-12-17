@@ -157,6 +157,58 @@ async fn a_failed_first_preparation_only_holds_an_established_connection() {
 }
 
 #[tokio::test]
+async fn a_failed_refill_in_another_room_keeps_only_the_original_connection() {
+    let session = Session::start(Duration::from_secs(900)).await;
+    let new_room = VOICE_CHANNEL + 1;
+    session.player.join(VOICE_CHANNEL).await.unwrap();
+    session.voice.refuse("source-1");
+    session.player.enqueue(item(1), new_room).await.unwrap();
+    let deadline = Duration::from_secs(3);
+    time::timeout(deadline, session.voice.settle(3))
+        .await
+        .unwrap();
+    let snapshot = session.player.snapshot().await.unwrap();
+    assert_eq!(snapshot.voice_channel_id, Some(VOICE_CHANNEL));
+    session.player.join(new_room).await.unwrap();
+    time::timeout(deadline, session.voice.settle(4))
+        .await
+        .unwrap();
+    assert_eq!(
+        session.voice.actions().last(),
+        Some(&VoiceAction::Joined(new_room))
+    );
+    session.finish().await;
+}
+
+#[tokio::test]
+async fn skipping_during_first_preparation_does_not_invent_a_connection() {
+    let session = Session::start(Duration::from_secs(900)).await;
+    let preparing = session.voice.block_preparation();
+    session
+        .player
+        .enqueue(item(1), VOICE_CHANNEL)
+        .await
+        .unwrap();
+    let deadline = Duration::from_secs(3);
+    time::timeout(deadline, preparing).await.unwrap().unwrap();
+    let skipped = session.player.skip().await.unwrap();
+    assert_eq!(skipped.transition.snapshot.voice_channel_id, None);
+    session.player.join(VOICE_CHANNEL).await.unwrap();
+    time::timeout(deadline, session.voice.settle(3))
+        .await
+        .unwrap();
+    assert_eq!(
+        session.voice.actions(),
+        [
+            VoiceAction::Stopped,
+            VoiceAction::Left,
+            VoiceAction::Joined(VOICE_CHANNEL)
+        ]
+    );
+    session.finish().await;
+}
+
+#[tokio::test]
 async fn a_channel_that_refuses_leaves_the_session_holding_nothing() {
     let session = Session::start(Duration::from_secs(900)).await;
     session.voice.refuse_the_channel();

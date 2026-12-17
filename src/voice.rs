@@ -623,6 +623,7 @@ pub mod fake {
         channel_refused: bool,
         /// The end-of-track callback for whatever is playing.
         ended: Option<Arc<dyn TrackEnded>>,
+        blocked_preparation: Option<tokio::sync::oneshot::Sender<()>>,
     }
 
     /// Records the sequence of things done to a voice channel.
@@ -679,6 +680,14 @@ pub mod fake {
 
         pub fn recover(&self) {
             self.state.lock().unwrap().unplayable.clear();
+        }
+
+        /// Signal when the next preparation starts and wait for cancellation.
+        #[must_use]
+        pub fn block_preparation(&self) -> tokio::sync::oneshot::Receiver<()> {
+            let (started, waiting) = tokio::sync::oneshot::channel();
+            self.state.lock().unwrap().blocked_preparation = Some(started);
+            waiting
         }
 
         #[must_use]
@@ -749,6 +758,11 @@ pub mod fake {
     #[async_trait]
     impl VoiceGateway for FakeVoice {
         async fn prepare(&self, track: &TrackMetadata) -> Result<Prepared, VoiceError> {
+            let blocked = self.state.lock().unwrap().blocked_preparation.take();
+            if let Some(started) = blocked {
+                let _ = started.send(());
+                return std::future::pending().await;
+            }
             if self
                 .state
                 .lock()

@@ -32,9 +32,8 @@ pub(super) async fn playback_worker(
     observability: ObservabilityState,
     cancellation: CancellationToken,
 ) {
-    let (feedback, reports) = watch::channel(None::<(WorkerFailure, bool)>);
+    let (feedback, reports) = watch::channel(None::<WorkerFailure>);
     let playback = async {
-        let mut connected = false;
         let mut deferred: Option<PlayerTransition> = None;
 
         loop {
@@ -68,17 +67,17 @@ pub(super) async fn playback_worker(
                             origin,
                             error: error.to_string(),
                         };
-                        connected = false;
-                        feedback.send_replace(Some((failure, connected)));
+                        player.set_connection(None);
+                        feedback.send_replace(Some(failure));
                     } else {
-                        connected = true;
+                        player.set_connection(Some(channel_id));
                     }
                 }
                 PlaybackDirective::Pause => voice.pause().await,
                 PlaybackDirective::Resume => voice.resume().await,
                 PlaybackDirective::SetVolume => voice.set_volume(volume).await,
                 PlaybackDirective::StopAndDisconnect | PlaybackDirective::Disconnect => {
-                    connected = false;
+                    player.set_connection(None);
                     voice.leave().await;
                 }
                 PlaybackDirective::IdleExpired => {
@@ -87,7 +86,7 @@ pub(super) async fn playback_worker(
                         .await;
                 }
                 PlaybackDirective::IdleDisconnect(_) | PlaybackDirective::ScheduledStop => {
-                    connected = false;
+                    player.set_connection(None);
                     voice.leave().await;
                     let notice =
                         if let PlaybackDirective::IdleDisconnect(hold) = transition.directive {
@@ -118,10 +117,12 @@ pub(super) async fn playback_worker(
                     )
                     .await
                     {
-                        StartTrackOutcome::Started => connected = true,
-                        StartTrackOutcome::Stale => {}
+                        StartTrackOutcome::Started | StartTrackOutcome::Stale => {}
                         StartTrackOutcome::Failed(failure) => {
-                            feedback.send_replace(Some((failure, connected)));
+                            if matches!(failure, WorkerFailure::Channel { .. }) {
+                                player.set_connection(None);
+                            }
+                            feedback.send_replace(Some(failure));
                         }
                         StartTrackOutcome::Superseded(next) => deferred = Some(*next),
                         StartTrackOutcome::Shutdown => break,
@@ -144,10 +145,10 @@ async fn report_failures(
     guild_id: u64,
     player: &GuildPlayerHandle,
     announcer: &Announcer,
-    mut reports: watch::Receiver<Option<(WorkerFailure, bool)>>,
+    mut reports: watch::Receiver<Option<WorkerFailure>>,
 ) {
     while reports.changed().await.is_ok() {
-        let Some((failure, connected)) = reports.borrow_and_update().clone() else {
+        let Some(failure) = reports.borrow_and_update().clone() else {
             continue;
         };
         match failure {
@@ -166,9 +167,7 @@ async fn report_failures(
                 fail_track(guild_id, player, announcer, &item, playback_id, &error).await;
             }
             WorkerFailure::Preparation(item, playback_id, error, unavailable) => {
-                let Ok(transition) = player
-                    .preparation_failed(playback_id, unavailable, connected)
-                    .await
+                let Ok(transition) = player.preparation_failed(playback_id, unavailable).await
                 else {
                     continue;
                 };
@@ -361,6 +360,7 @@ async fn start_track(
         title = %single_line(&item.track.title, 200),
         "playback submitted"
     );
+    player.set_connection(Some(channel_id));
     // A track that started the moment somebody asked for it has already been
     // named, by the reply to the command that asked. Saying it again here put
     // the same card in the same channel twice, seconds apart.

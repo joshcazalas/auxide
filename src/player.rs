@@ -226,7 +226,7 @@ enum Departure {
     Finished,
     Skipped,
     Failed,
-    PreparationFailed { connected: bool },
+    PreparationFailed,
     SourceUnavailable,
 }
 
@@ -344,6 +344,8 @@ struct GuildPlayer {
     random: StdRng,
     receiver: mpsc::Receiver<PlayerCommand>,
     transitions: mpsc::Sender<PlayerTransition>,
+    /// A requested channel can be ahead of the actual voice connection.
+    connected: watch::Sender<Option<u64>>,
 }
 
 impl GuildPlayer {
@@ -600,6 +602,11 @@ impl GuildPlayer {
     }
 
     async fn emit(&self, transition: PlayerTransition) -> bool {
+        // A new request can reach the actor before the worker finishes
+        // leaving. Never carry that old connection into the new queue.
+        if transition.snapshot.voice_channel_id.is_none() {
+            self.connected.send_replace(None);
+        }
         self.publish_target();
         if transition.directive == PlaybackDirective::None {
             return true;
@@ -797,9 +804,13 @@ impl GuildPlayer {
                 transition: self.finish_schedule(),
             };
         }
-        let directive = self
-            .advance(Some(skipped.clone()), Departure::Skipped)
-            .map_or(PlaybackDirective::Stop, PlaybackDirective::Replace);
+        let directive = match self.advance(Some(skipped.clone()), Departure::Skipped) {
+            Some(next) => PlaybackDirective::Replace(next),
+            None if self.voice_channel_id.is_some() => PlaybackDirective::Stop,
+            // A join may still finish after this skip. Release it rather
+            // than leaving an untracked idle connection behind.
+            None => PlaybackDirective::Disconnect,
+        };
         SkipOutcome {
             skipped: Some(skipped),
             transition: self.transition(directive),
@@ -1128,8 +1139,7 @@ impl GuildPlayer {
             return self.finish_schedule();
         }
         if reason == Departure::SourceUnavailable
-            || (matches!(reason, Departure::PreparationFailed { .. })
-                && self.failed_predecessor.is_some())
+            || (reason == Departure::PreparationFailed && self.failed_predecessor.is_some())
         {
             // A concurrent enqueue may already have filled the freed slot.
             // Never evict an accepted request or exceed the configured bound.
@@ -1157,13 +1167,6 @@ impl GuildPlayer {
             self.hold = Some(Hold::Abandoned);
             self.idle_deadline = Some(deadline);
         }
-        if self.current.is_none()
-            && matches!(reason, Departure::PreparationFailed { connected: false })
-        {
-            // The worker never joined. There is no connection to hold or
-            // announce leaving, and a fresh join must be possible immediately.
-            self.clear();
-        }
         self.transition(directive)
     }
 
@@ -1182,7 +1185,7 @@ impl GuildPlayer {
         self.hold = None;
         self.votes.clear();
         self.failed_predecessor = None;
-        if matches!(reason, Departure::PreparationFailed { .. }) && !self.pending.is_empty() {
+        if reason == Departure::PreparationFailed && !self.pending.is_empty() {
             self.failed_predecessor.clone_from(&left);
         }
         if matches!(reason, Departure::Finished | Departure::Skipped)
@@ -1215,6 +1218,22 @@ impl GuildPlayer {
             self.pending.pop_front()
         };
         self.rotate_requesters();
+        if self.current.is_none()
+            && matches!(reason, Departure::Skipped | Departure::PreparationFailed)
+        {
+            // The first track may never have reached voice. A failed refill
+            // in another room can also leave the original connection intact.
+            let held = *self.connected.borrow();
+            if let Some(channel) = held
+                && (reason == Departure::PreparationFailed
+                    || Some(channel) == self.voice_channel_id)
+            {
+                self.take_channel(channel);
+            } else {
+                self.clear();
+                return None;
+            }
+        }
         self.idle_deadline = if self.current.is_some() {
             None
         } else {
