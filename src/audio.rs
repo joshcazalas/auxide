@@ -111,7 +111,10 @@ impl AudioPipeline {
         track: &TrackMetadata,
         cancellation: CancellationToken,
     ) -> Result<(Input, StreamHealth)> {
-        let health = StreamHealth::default();
+        let health = StreamHealth {
+            cancellation: cancellation.clone(),
+            ..StreamHealth::default()
+        };
         let input = time::timeout(
             PREPARE_TIMEOUT,
             self.prepare_input(track, cancellation, health.clone()),
@@ -225,11 +228,18 @@ pub struct AudioProbe {
 /// A transport error may reach the parser as EOF and Songbird as a normal end.
 /// Record it below the parser, where an ordinary end is still a zero-byte read.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct StreamHealth(Arc<AtomicBool>);
+pub(crate) struct StreamHealth {
+    failed: Arc<AtomicBool>,
+    cancellation: CancellationToken,
+}
 
 impl StreamHealth {
+    pub(crate) fn cancel_on_drop(&self) -> tokio_util::sync::DropGuard {
+        self.cancellation.clone().drop_guard()
+    }
+
     pub(crate) fn check(&self) -> Result<(), String> {
-        if self.0.load(Ordering::Acquire) {
+        if self.failed.load(Ordering::Acquire) {
             Err("the audio download was interrupted".to_owned())
         } else {
             Ok(())
@@ -245,6 +255,13 @@ struct SequentialInput {
     cancellation: CancellationToken,
 }
 
+impl Drop for SequentialInput {
+    fn drop(&mut self) {
+        // The adapter's async reader can outlive the decoder during a request.
+        self.cancellation.cancel();
+    }
+}
+
 impl Read for SequentialInput {
     fn read(&mut self, buffer: &mut [u8]) -> IoResult<usize> {
         if self.cancellation.is_cancelled() {
@@ -252,7 +269,7 @@ impl Read for SequentialInput {
         }
         self.inner.read(buffer).inspect_err(|error| {
             if error.kind() != IoErrorKind::Interrupted {
-                self.health.0.store(true, Ordering::Release);
+                self.health.failed.store(true, Ordering::Release);
             }
         })
     }
