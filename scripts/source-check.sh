@@ -40,9 +40,9 @@ readonly MIN_SECONDS=120 MAX_SECONDS=300 PROBE_PACKETS=30000
 # CI supplies the cached, wrapped Nix executable. Local development continues
 # to use Cargo unless an operator explicitly selects an installed binary.
 if [[ -n "${AUXIDE_BIN:-}" ]]; then
-  auxide=("${AUXIDE_BIN}" --config "${AUXIDE_CONFIG:-config.toml}")
+  auxide=("${AUXIDE_BIN}")
 else
-  auxide=(cargo run --locked --quiet -- --config "${AUXIDE_CONFIG:-config.toml}")
+  auxide=(cargo run --locked --quiet --)
 fi
 failures=0
 
@@ -148,12 +148,32 @@ check_decode() {
 # and this whole script exists to report that reason to somebody who was not
 # watching. Throwing it away left "the probe exited non-zero" as the entire
 # finding.
-PROBE_STDERR="$(mktemp)"
-readonly PROBE_STDERR
-trap 'rm -f "${PROBE_STDERR}"' EXIT
+probe_dir="$(mktemp -d)"
+readonly PROBE_STDERR="${probe_dir}/stderr"
+trap 'rm -rf "${probe_dir}"' EXIT
 
 run_probe() {
-  "${auxide[@]}" "$@" 2>"${PROBE_STDERR}"
+  # Do not mix a failed command's partial output with the retry's result.
+  if "${auxide[@]}" --config "${AUXIDE_CONFIG:-config.toml}" "$@" >"${probe_dir}/result" 2>"${PROBE_STDERR}"; then
+    cat "${probe_dir}/result"
+    return
+  fi
+  if [[ -z "${AUXIDE_DIAGNOSTIC_CONFIG:-}" ]] ||
+    ! grep -Fq 'source resolver process failed: process timed out after' "${PROBE_STDERR}"; then
+    return 1
+  fi
+
+  # This function runs in a subshell. Keep the failure even if the longer
+  # retry returns usable input for the next probe.
+  echo "$1 missed the default resolver deadline. Retrying with a longer deadline." >&2
+  report_stderr
+  echo "$1" >>"${probe_dir}/timeouts"
+  if "${auxide[@]}" --config "${AUXIDE_DIAGNOSTIC_CONFIG}" "$@" 2>"${PROBE_STDERR}"; then
+    echo "$1 succeeded on the longer retry. The original lookup was slow." >&2
+    return 0
+  fi
+  echo "$1 also failed on the longer retry." >&2
+  return 1
 }
 
 # What the probe said on its way out, indented so it reads as detail.
@@ -239,6 +259,9 @@ else
   report_stderr
 fi
 
+if [[ -s "${probe_dir}/timeouts" ]]; then
+  fail "deadline: resolver timed out during $(paste -sd, "${probe_dir}/timeouts")"
+fi
 if ((failures > 0)); then
   echo "==> ${failures} check(s) failed; inspect the metadata, delivery, and decoding results above" >&2
   exit 1

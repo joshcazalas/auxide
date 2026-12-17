@@ -10,10 +10,21 @@ cat > "${test_directory}/fake auxide" <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-[[ "$1" == --config && "$2" == "${PROBE_TEST_CONFIG}" ]] || exit 90
+[[ "$1" == --config ]] || exit 90
+config="$2"
 shift 2
 command="$1"
 shift
+if [[ "${command}" == "${PROBE_TEST_TIMEOUT:-}" ]]; then
+  if [[ "${config}" == "${PROBE_TEST_CONFIG}" ]]; then
+    echo 'discard partial output'
+    echo 'Error: source resolver process failed: process timed out after 20s: yt-dlp' >&2
+    exit 1
+  fi
+  [[ "${config}" == "${AUXIDE_DIAGNOSTIC_CONFIG}" ]] || exit 90
+else
+  [[ "${config}" == "${PROBE_TEST_CONFIG}" ]] || exit 90
+fi
 if [[ "${command}" == "${PROBE_TEST_FAIL}" ]]; then
   echo "simulated ${command} failure" >&2
   exit 23
@@ -52,6 +63,7 @@ check() {
   if output="$(env \
     AUXIDE_BIN="${test_directory}/fake auxide" \
     AUXIDE_CONFIG="${test_directory}/config with spaces.toml" \
+    AUXIDE_DIAGNOSTIC_CONFIG="${test_directory}/longer deadline.toml" \
     PROBE_TEST_CONFIG="${test_directory}/config with spaces.toml" \
     PROBE_TEST_FAIL='' \
     PROBE_TEST_FETCH=$'2097152\t4194304' \
@@ -72,6 +84,16 @@ check() {
     exit 1
   fi
   for assignment in "$@"; do
+    if [[ "${assignment}" == PROBE_TEST_TIMEOUT=* ]]; then
+      local command="${assignment#*=}"
+      if [[ "${output}" != *"FAIL deadline:"* || "${output}" != *'process timed out after 20s'* ]] ||
+        [[ "${expected}" == deadline && ( "${output}" != *"${command} succeeded on the longer retry"* ||
+          "${output}" != *'ok   decode'* || "${output}" != *'1 check(s) failed'* ) ]] ||
+        [[ "${expected}" != deadline && "${output}" != *"${command} also failed on the longer retry"* ]]; then
+        printf 'FAIL %s: unexpected deadline diagnostics\n%s\n' "${description}" "${output}" >&2
+        exit 1
+      fi
+    fi
     if [[ "${assignment}" == PROBE_TEST_FAIL=* && "${output}" != *"simulated ${assignment#*=} failure"* ]]; then
       printf 'FAIL %s: command stderr was lost\n%s\n' "${description}" "${output}" >&2
       exit 1
@@ -137,5 +159,9 @@ check inspect 'failed metadata resolution' PROBE_TEST_FAIL=youtube-inspect
 check playlist 'failed playlist expansion' PROBE_TEST_FAIL=youtube-playlist
 check fetch 'failed media delivery' PROBE_TEST_FAIL=youtube-fetch
 check decode 'failed audio parsing/decoding' PROBE_TEST_FAIL=youtube-probe
+for probe in search inspect playlist fetch probe; do
+  check deadline "slow ${probe} still checks the whole song" PROBE_TEST_TIMEOUT="youtube-${probe}"
+done
+check search 'both deadlines fail' PROBE_TEST_TIMEOUT=youtube-search PROBE_TEST_FAIL=youtube-search
 
 printf 'Source canary: %d offline cases passed\n' "${cases}"
