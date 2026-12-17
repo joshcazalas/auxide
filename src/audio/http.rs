@@ -147,7 +147,22 @@ enum BodyState {
     Whole {
         response: reqwest::Response,
         skip: u64,
+        received: u64,
     },
+}
+
+fn remember_length(length: &OnceLock<u64>, size: u64) -> IoResult<()> {
+    match size.cmp(length.get_or_init(|| size)) {
+        std::cmp::Ordering::Equal => Ok(()),
+        std::cmp::Ordering::Less => Err(IoError::new(
+            IoErrorKind::UnexpectedEof,
+            "media response shorter than the original length",
+        )),
+        std::cmp::Ordering::Greater => Err(IoError::new(
+            IoErrorKind::InvalidData,
+            "media length changed during playback",
+        )),
+    }
 }
 
 impl AudioPipeline {
@@ -211,14 +226,23 @@ impl ChunkedHttpRequest {
                 async move {
                     loop {
                         match &mut state {
-                            BodyState::Whole { response, skip } => {
+                            BodyState::Whole { response, skip, received } => {
                                 let Some(bytes) = response
                                     .chunk()
                                     .await
                                     .map_err(|e| IoError::other(e.without_url()))?
                                 else {
+                                    if *skip != 0 || length.get().is_some_and(|end| *received < *end) {
+                                        return Err(IoError::new(IoErrorKind::UnexpectedEof, "whole media response ended early"));
+                                    }
                                     return Ok(None);
                                 };
+                                // Count from byte zero, including the prefix we
+                                // already delivered before the range was ignored.
+                                *received += bytes.len() as u64;
+                                if length.get().is_some_and(|end| *received > *end) {
+                                    return Err(IoError::new(IoErrorKind::InvalidData, "whole media response exceeded the original length"));
+                                }
                                 let dropped = usize::try_from(*skip)
                                     .unwrap_or(usize::MAX)
                                     .min(bytes.len());
@@ -244,9 +268,13 @@ impl ChunkedHttpRequest {
                                         return Ok(None);
                                     }
                                     Chunk::Whole(response) => {
+                                        if let Some(size) = response.content_length() {
+                                            remember_length(&length, size)?;
+                                        }
                                         state = BodyState::Whole {
                                             response,
                                             skip: *position,
+                                            received: 0,
                                         }
                                     }
                                     Chunk::Range {
@@ -255,9 +283,7 @@ impl ChunkedHttpRequest {
                                     } => {
                                         *position += bytes.len() as u64;
                                         if let Some(size) = stated {
-                                            if *length.get_or_init(|| size) != size {
-                                                return Err(IoError::new(IoErrorKind::InvalidData, "media length changed during playback"));
-                                            }
+                                            remember_length(&length, size)?;
                                             *total = Some(size);
                                         }
                                         return Ok(Some((bytes, state)));

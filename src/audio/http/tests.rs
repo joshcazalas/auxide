@@ -16,6 +16,8 @@ enum Reply {
     Full,
     /// Serve only this many of the requested bytes, and say so honestly.
     Short(usize),
+    /// Ignore the range and serve this many bytes from the beginning.
+    Whole { size: usize, declare_length: bool },
     /// Refuse, with a status. An answer, however unwelcome.
     Refuse(u16),
     /// Redirect to another path on the loopback server, outside the media CDN.
@@ -65,6 +67,21 @@ async fn origin(body: Arc<Vec<u8>>, replies: Vec<Reply>) -> Origin {
             let start = usize::try_from(start).unwrap();
             let asked = usize::try_from(end).unwrap().min(total - 1) - start + 1;
             let served = match reply {
+                Reply::Whole {
+                    size,
+                    declare_length,
+                } => {
+                    let length = if declare_length {
+                        format!("Content-Length: {size}\r\n")
+                    } else {
+                        String::new()
+                    };
+                    let head = format!("HTTP/1.1 200 OK\r\n{length}Connection: close\r\n\r\n");
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body[..size]).await;
+                    let _ = socket.shutdown().await;
+                    continue;
+                }
                 Reply::Redirect => {
                     socket
                         .write_all(b"HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -600,6 +617,36 @@ async fn resumes_from_the_bytes_that_arrived() {
         ranges[1].0, 1024,
         "the next request must pick up where the last response stopped"
     );
+}
+
+#[tokio::test]
+async fn a_whole_response_must_match_the_original_range_total() {
+    let body = media(4096);
+    for declare_length in [true, false] {
+        for size in [512, 2048, body.len()] {
+            let server = origin(
+                Arc::clone(&body),
+                vec![
+                    Reply::Short(1024),
+                    Reply::Whole {
+                        size,
+                        declare_length,
+                    },
+                ],
+            )
+            .await;
+            let mut played = Vec::new();
+            let result = request(&server.url).open(0).read_to_end(&mut played).await;
+            if size == body.len() {
+                result.unwrap();
+                assert_eq!(played, *body);
+            } else {
+                assert_eq!(result.unwrap_err().kind(), IoErrorKind::UnexpectedEof);
+                assert!(played.len() >= 1024 && body.starts_with(&played));
+            }
+            assert_eq!(server.ranges.lock().unwrap().last(), Some(&(1024, 4095)));
+        }
+    }
 }
 
 #[tokio::test]
