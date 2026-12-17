@@ -11,7 +11,8 @@ use crate::{
     source::{Playlist, ResolvedAudio, SourceError, SourceResolver, TrackMetadata},
 };
 
-const AUDIO_FORMAT: &str = "bestaudio[abr>0][vcodec=none]/bestaudio";
+const AUDIO_FORMAT: &str =
+    "bestaudio[protocol=https][abr>0][vcodec=none]/bestaudio[protocol=https]";
 
 /// What to tell yt-dlp about which `YouTube` to be, and who will vouch for it.
 ///
