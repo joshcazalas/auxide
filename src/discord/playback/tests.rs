@@ -499,6 +499,51 @@ async fn an_exhausted_queue_stops_playing_but_keeps_the_channel() {
 }
 
 #[tokio::test]
+async fn losing_the_driver_parks_once_and_a_late_disconnect_cannot_interrupt_retry() {
+    let session = Session::start(Duration::from_secs(900)).await;
+    session
+        .player
+        .enqueue_all(vec![item(1), item(2)], VOICE_CHANNEL)
+        .await
+        .unwrap();
+    time::timeout(Duration::from_secs(3), session.voice.settle(2))
+        .await
+        .unwrap();
+    let lost = session.voice.completion().unwrap();
+    lost.disconnected(VOICE_CHANNEL + 1).await;
+    assert!(session.discord.requests().is_empty());
+    lost.disconnected(VOICE_CHANNEL).await;
+    time::timeout(Duration::from_secs(3), session.voice.settle(3))
+        .await
+        .unwrap();
+    let parked = session.player.snapshot().await.unwrap();
+    assert_eq!(parked.voice_channel_id, None);
+    assert_eq!(parked.current.unwrap().queue_id, item(1).queue_id);
+    assert_eq!(parked.pending[0].queue_id, item(2).queue_id);
+    assert_eq!(session.voice.actions()[2], VoiceAction::Left);
+    lost.disconnected(VOICE_CHANNEL).await;
+    lost.ended(Ok(())).await;
+    session.player.join(VOICE_CHANNEL).await.unwrap();
+    time::timeout(Duration::from_secs(3), session.voice.settle(5))
+        .await
+        .unwrap();
+    lost.disconnected(VOICE_CHANNEL).await;
+    assert_eq!(
+        session.voice.actions()[3..],
+        [VoiceAction::Stopped, played(1, 50)]
+    );
+    let retried = session.player.snapshot().await.unwrap();
+    assert_eq!(retried.voice_channel_id, Some(VOICE_CHANNEL));
+    assert_eq!(retried.len(), 2);
+    let requests = session.discord.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].path.ends_with("/channels/99/messages"));
+    let notice = requests[0].body["content"].as_str().unwrap();
+    assert!(notice.contains("lost the voice connection") && notice.contains("/join"));
+    session.finish().await;
+}
+
+#[tokio::test]
 async fn playback_errors_are_announced_once_and_never_repeated() {
     for mode in [RepeatMode::Single, RepeatMode::All] {
         let session = Session::start(Duration::from_secs(900)).await;

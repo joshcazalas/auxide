@@ -430,6 +430,30 @@ struct RuntimeTrackFinished {
 
 #[async_trait]
 impl TrackEnded for RuntimeTrackFinished {
+    async fn disconnected(&self, channel_id: u64) {
+        if self
+            .player
+            .park_in(channel_id, self.playback_id)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        tracing::warn!(
+            guild_id = self.guild_id,
+            channel_id,
+            "lost voice connection"
+        );
+        self.announcer.announce(
+            self.guild_id,
+            Some(self.item.response_channel_id),
+            Announcement::text(format!(
+                "I lost the voice connection. I'll keep the queue for {}. Use `/join` to restart the current track.",
+                self.announcer.idle_hold()
+            )),
+        ).await;
+    }
+
     async fn ended(&self, result: Result<(), String>) {
         if let Err(error) = result {
             fail_track(
