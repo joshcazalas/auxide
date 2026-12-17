@@ -24,7 +24,8 @@ in [config.toml](config.example.toml).
 - private playback progress on `/now-playing` when the player can report it;
 - `/play-next` for one track and `/move` for changing waiting positions;
 - optional turns by requester with `/fairqueue`, with first-in, first-out ordering by default;
-- private confirmation for repeated videos and optional duplicate filtering on playlists and imports;
+- private confirmation for repeats requested through `/play` and `/play-next`, with direct replays
+  through `/history` and optional duplicate filtering on playlists and imports;
 - scheduled stops with `/stop after:current` or `/stop minutes:30`, cancelled with `/stop cancel:true`;
 - vote-to-skip for the current track, and bulk removal of waiting ones by position or requester;
 - a bounded history of what already played, with `/export` and `/import` to save and restore a queue;
