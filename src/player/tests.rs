@@ -1336,3 +1336,46 @@ async fn late_join_errors_cannot_park_a_retry_in_the_same_room() {
         assert!(player.park_in(10, next.playback_id).await.is_ok());
     }
 }
+
+#[tokio::test]
+async fn a_move_authorized_before_a_voice_transfer_does_not_change_the_new_queue() {
+    let (player, _effects, _task) = spawn_guild_player(1, 8, 8, 1, Duration::from_secs(60), 50);
+    player
+        .enqueue_all((1..=3).map(item).collect(), 10)
+        .await
+        .unwrap();
+    player.voice_moved(10, Some(11)).await.unwrap();
+    assert_eq!(
+        player.move_track(1, 2, 10).await,
+        Err(PlayerError::NotConnected)
+    );
+    player.park().await.unwrap();
+    assert_eq!(
+        player.move_track(1, 2, 11).await,
+        Err(PlayerError::NotConnected)
+    );
+    assert_eq!(player.snapshot().await.unwrap().pending, [item(2), item(3)]);
+}
+
+#[tokio::test]
+async fn moves_use_final_positions_and_leave_the_playing_track_and_votes_alone() {
+    let (player, _effects, _task) = spawn_guild_player(1, 30, 8, 1, Duration::from_secs(60), 50);
+    player
+        .enqueue_all((1..=24).map(item).collect(), 10)
+        .await
+        .unwrap();
+    let before = player.snapshot().await.unwrap();
+    let _ = player.vote_skip(81, 2).await.unwrap();
+    let moved = player.move_track(22, 1, 10).await.unwrap();
+    assert_eq!(moved.pending[0], item(23));
+    assert_eq!(moved.pending[1..22], before.pending[..21]);
+    assert_eq!(player.move_track(1, 22, 10).await.unwrap(), before);
+    for (from, to) in [(1, 1), (0, 1), (1, 0), (24, 1), (1, 24)] {
+        assert!(player.move_track(from, to, 10).await.is_err());
+        assert_eq!(player.snapshot().await.unwrap(), before);
+    }
+    assert!(matches!(
+        player.vote_skip(82, 2).await.unwrap(),
+        SkipVerdict::Skipped(_)
+    ));
+}

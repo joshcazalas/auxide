@@ -423,6 +423,19 @@ impl GuildPlayer {
                 }
                 let _ = reply.send(result);
             }
+            PlayerCommand::Move {
+                from,
+                to,
+                channel,
+                reply,
+            } => {
+                let result = if self.voice_channel_id == Some(channel) {
+                    self.move_track(from, to)
+                } else {
+                    Err(PlayerError::NotConnected)
+                };
+                let _ = reply.send(result);
+            }
             PlayerCommand::RemoveRange { from, to, reply } => {
                 let _ = reply.send(self.remove_range(from, to));
             }
@@ -702,14 +715,33 @@ impl GuildPlayer {
         self.shuffle = false;
     }
 
-    fn remove(&mut self, position: usize) -> Result<RemoveOutcome, PlayerError> {
-        let index = position
+    fn waiting_index(&self, position: usize) -> Result<usize, PlayerError> {
+        position
             .checked_sub(1)
             .filter(|index| *index < self.pending.len())
             .ok_or(PlayerError::NoSuchPosition {
                 position,
                 waiting: self.pending.len(),
-            })?;
+            })
+    }
+
+    fn move_track(&mut self, from: usize, to: usize) -> Result<PlayerSnapshot, PlayerError> {
+        // Validate both endpoints against the same queue before changing either.
+        let from = self.waiting_index(from)?;
+        let to = self.waiting_index(to)?;
+        if from == to {
+            return Err(PlayerError::SamePosition);
+        }
+        let item = self
+            .pending
+            .remove(from)
+            .expect("validated waiting position");
+        self.pending.insert(to, item);
+        Ok(self.snapshot())
+    }
+
+    fn remove(&mut self, position: usize) -> Result<RemoveOutcome, PlayerError> {
+        let index = self.waiting_index(position)?;
         let removed = self
             .pending
             .remove(index)
@@ -1097,6 +1129,8 @@ pub enum PlayerError {
     VolumeOutOfRange { max_percent: u16 },
     #[error("there is no track waiting at position {position}; {waiting} are queued")]
     NoSuchPosition { position: usize, waiting: usize },
+    #[error("the track is already at that position")]
+    SamePosition,
 }
 
 #[cfg(test)]

@@ -54,7 +54,7 @@ fn audience_for(command: &str, argument: Option<&str>) -> Audience {
         // Queueing a whole file does; asking what already played, or saving it,
         // does not.
         "skip" | "stop" | "shuffle" | "repeat" | "pause" | "resume" | "clear" | "remove"
-        | "import" | "join" | "leave" => Audience::Channel,
+        | "move" | "import" | "join" | "leave" => Audience::Channel,
         _ => Audience::Requester,
     }
 }
@@ -108,6 +108,7 @@ mod tests {
         );
         assert_eq!(audience_for("skip", None), Audience::Channel);
         assert_eq!(audience_for("stop", None), Audience::Channel);
+        assert_eq!(audience_for("move", None), Audience::Channel);
         assert_eq!(audience_for("shuffle", None), Audience::Channel);
         assert_eq!(audience_for("pause", None), Audience::Channel);
         assert_eq!(audience_for("resume", None), Audience::Channel);
