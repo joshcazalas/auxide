@@ -67,7 +67,9 @@ release. To ship sooner, select **Run workflow** on `main`. Both paths skip comm
 have already shipped. A manual release resets the starting point for the next Monday.
 
 When there are changes to ship, both paths run the full pull request CI suite on the
-exact release commit. A failed or cancelled check blocks publication. The live YouTube
+exact release commit. Before staging the draft, the workflow runs the offline container
+checks on the versioned archive and verifies the binary version and both image references
+in the generated Compose file. A failed or cancelled check blocks publication. The live YouTube
 probe runs separately, so a temporary source outage cannot block a release.
 
 The first version is `v0.1.0`. After that, apply labels to the original PRs before release.
