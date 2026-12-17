@@ -633,6 +633,47 @@ async fn timeout_notices_follow_the_last_session_and_distinguish_parked_queues()
 }
 
 #[tokio::test]
+async fn an_expired_sleep_timer_leaves_and_reports_to_the_scheduling_channel_once() {
+    let session = Session::start(Duration::from_secs(900)).await;
+    session
+        .player
+        .enqueue_all(vec![item(1), item(2)], VOICE_CHANNEL)
+        .await
+        .unwrap();
+    time::timeout(Duration::from_secs(3), session.voice.settle(2))
+        .await
+        .unwrap();
+    session
+        .player
+        .schedule_stop(
+            VOICE_CHANNEL,
+            88,
+            Some(crate::player::StopWhen::At(time::Instant::now())),
+        )
+        .await
+        .unwrap();
+    time::timeout(Duration::from_secs(3), session.discord.settle(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        session.voice.actions(),
+        [VoiceAction::Stopped, played(1, 50), VoiceAction::Left]
+    );
+    let notices = session.discord.requests();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].path.ends_with("/channels/88/messages"));
+    assert!(
+        notices[0].body["content"]
+            .as_str()
+            .unwrap()
+            .contains("Stopped as scheduled")
+    );
+    assert!(session.player.snapshot().await.unwrap().is_empty());
+    session.finish().await;
+}
+
+#[tokio::test]
 async fn an_expired_idle_hold_gives_up_the_channel() {
     let session = Session::start(Duration::from_millis(80)).await;
     session

@@ -1338,6 +1338,26 @@ async fn late_join_errors_cannot_park_a_retry_in_the_same_room() {
 }
 
 #[tokio::test]
+async fn a_move_authorized_before_a_voice_transfer_does_not_change_the_new_queue() {
+    let (player, _effects, _task) = spawn_guild_player(1, 8, 8, 1, Duration::from_secs(60), 50);
+    player
+        .enqueue_all((1..=3).map(item).collect(), 10)
+        .await
+        .unwrap();
+    player.voice_moved(10, Some(11)).await.unwrap();
+    assert_eq!(
+        player.move_track(1, 2, 10).await,
+        Err(PlayerError::NotConnected)
+    );
+    player.park().await.unwrap();
+    assert_eq!(
+        player.move_track(1, 2, 11).await,
+        Err(PlayerError::NotConnected)
+    );
+    assert_eq!(player.snapshot().await.unwrap().pending, [item(2), item(3)]);
+}
+
+#[tokio::test]
 async fn moves_use_final_positions_and_leave_the_playing_track_and_votes_alone() {
     let (player, _effects, _task) = spawn_guild_player(1, 30, 8, 1, Duration::from_secs(60), 50);
     player
@@ -1346,12 +1366,12 @@ async fn moves_use_final_positions_and_leave_the_playing_track_and_votes_alone()
         .unwrap();
     let before = player.snapshot().await.unwrap();
     let _ = player.vote_skip(81, 2).await.unwrap();
-    let moved = player.move_track(22, 1).await.unwrap();
+    let moved = player.move_track(22, 1, 10).await.unwrap();
     assert_eq!(moved.pending[0], item(23));
     assert_eq!(moved.pending[1..22], before.pending[..21]);
-    assert_eq!(player.move_track(1, 22).await.unwrap(), before);
+    assert_eq!(player.move_track(1, 22, 10).await.unwrap(), before);
     for (from, to) in [(1, 1), (0, 1), (1, 0), (24, 1), (1, 24)] {
-        assert!(player.move_track(from, to).await.is_err());
+        assert!(player.move_track(from, to, 10).await.is_err());
         assert_eq!(player.snapshot().await.unwrap(), before);
     }
     assert!(matches!(
@@ -1361,13 +1381,48 @@ async fn moves_use_final_positions_and_leave_the_playing_track_and_votes_alone()
 }
 
 #[tokio::test]
+async fn next_choices_cannot_restart_a_session_after_leave_or_stop() {
+    let (player, _effects, _task) = spawn_guild_player(1, 8, 16, 1, Duration::from_secs(60), 50);
+    let empty = Placement::Next(player.snapshot().await.unwrap().playback_id, None);
+    player.enqueue(item(1), 10).await.unwrap();
+    let active = Placement::Next(playing(&player), Some(10));
+    player.park().await.unwrap();
+    assert_eq!(
+        player
+            .enqueue_checked(item(2), 10, active, Duplicates::Warn)
+            .await,
+        Err(PlayerError::TrackChanged)
+    );
+    let parked = Placement::Next(playing(&player), None);
+    let resumed = player
+        .enqueue_checked(item(3), 10, parked, Duplicates::Warn)
+        .await
+        .unwrap();
+    assert_eq!(resumed.snapshot.current, Some(item(1)));
+    assert_eq!(resumed.snapshot.pending, [item(3)]);
+    player.stop().await.unwrap();
+    assert_eq!(
+        player
+            .enqueue_checked(item(4), 10, empty, Duplicates::Warn)
+            .await,
+        Err(PlayerError::TrackChanged)
+    );
+    assert!(player.snapshot().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn next_requests_are_atomic_and_bound_to_the_original_playback() {
     let (player, _effects, _task) = spawn_guild_player(1, 4, 16, 1, Duration::from_secs(60), 50);
     player
-        .enqueue_checked(item(1), 10, Placement::Next(None), Duplicates::Warn)
+        .enqueue_checked(
+            item(1),
+            10,
+            Placement::Next(player.snapshot().await.unwrap().playback_id, None),
+            Duplicates::Warn,
+        )
         .await
         .unwrap();
-    let next = Placement::Next(Some(playing(&player)));
+    let next = Placement::Next(playing(&player), Some(10));
     player.enqueue(item(2), 10).await.unwrap();
     player.hold(Hold::Requested).await.unwrap();
     for id in [3, 4] {
@@ -1393,7 +1448,7 @@ async fn next_requests_are_atomic_and_bound_to_the_original_playback() {
             .await,
         Err(PlayerError::TrackChanged)
     );
-    let next = Placement::Next(Some(playing(&player)));
+    let next = Placement::Next(playing(&player), Some(10));
     player.shuffle(ShuffleChange::Enable).await.unwrap();
     assert_eq!(
         player
@@ -1565,6 +1620,40 @@ async fn a_sleep_timer_can_be_replaced_cancelled_or_expire_during_a_pause() {
 }
 
 #[tokio::test]
+async fn an_idle_refill_keeps_the_sleep_timer_only_in_its_original_room() {
+    for (join_first, channel) in [(true, 11), (false, 11), (false, 10)] {
+        let (player, _effects, _actor) =
+            spawn_guild_player(7, 8, 8, 1, Duration::from_secs(30), 50);
+        player.enqueue(item(1), 10).await.unwrap();
+        let timer = StopWhen::At(Instant::now() + Duration::from_secs(60));
+        player.schedule_stop(10, 90, Some(timer)).await.unwrap();
+        player.track_finished(playing(&player)).await.unwrap();
+        if join_first {
+            player.join(channel).await.unwrap();
+        }
+        player
+            .enqueue_all(vec![item(2), item(3)], channel)
+            .await
+            .unwrap();
+        player.voice_moved(10, Some(channel)).await.unwrap();
+        assert_eq!(
+            player
+                .schedule_stop(channel, 91, Some(StopWhen::AfterCurrent))
+                .await
+                .unwrap(),
+            channel == 10
+        );
+        let place = Placement::Next(playing(&player), Some(channel));
+        assert_eq!(
+            player
+                .enqueue_checked(item(4), channel, place, Duplicates::Warn)
+                .await,
+            Err(PlayerError::StoppingAfterCurrent)
+        );
+    }
+}
+
+#[tokio::test]
 async fn schedules_never_follow_a_move_leave_or_new_session() {
     let (player, _effects, _actor) = spawn_guild_player(7, 8, 8, 16, Duration::from_secs(30), 50);
     player
@@ -1705,8 +1794,11 @@ async fn fair_mode_enforces_one_order_and_resets_at_the_end_of_the_session() {
     ] {
         assert_eq!(player.shuffle(change).await, Err(PlayerError::FairOrder));
     }
-    assert_eq!(player.move_track(1, 2).await, Err(PlayerError::FairOrder));
-    let placement = Placement::Next(Some(playing(&player)));
+    assert_eq!(
+        player.move_track(1, 2, 10).await,
+        Err(PlayerError::FairOrder)
+    );
+    let placement = Placement::Next(playing(&player), Some(10));
     assert_eq!(
         player
             .enqueue_checked(item(5), 10, placement, Duplicates::Warn)
