@@ -2,9 +2,19 @@
 
 set -Eeuo pipefail
 
-if [[ $# != 1 ]]; then
-  echo "usage: $0 OCI_ARCHIVE" >&2
+if (( $# < 1 || $# > 2 )); then
+  echo "usage: $0 OCI_ARCHIVE [RELEASE_TAG]" >&2
   exit 2
+fi
+
+release_tag="${2:-}"
+source_directory=.
+archive="docker-archive:$1"
+if [[ -n "${release_tag}" ]]; then
+  source_directory="$(dirname -- "$1")"
+  expected_image="ghcr.io/${GITHUB_REPOSITORY:-joshcazalas/auxide}:${release_tag}"
+  # Select the embedded tag explicitly. Skopeo rejects a mismatched archive.
+  archive+=":${expected_image}"
 fi
 
 test_directory="$(mktemp -d)"
@@ -25,7 +35,7 @@ trap cleanup EXIT
 cat > "${test_directory}/policy.json" <<'JSON'
 {"default":[{"type":"reject"}],"transports":{"docker-archive":{"":[{"type":"insecureAcceptAnything"}]}}}
 JSON
-skopeo --policy "${test_directory}/policy.json" copy "docker-archive:$1" "docker-daemon:${test_image}"
+skopeo --policy "${test_directory}/policy.json" copy "${archive}" "docker-daemon:${test_image}"
 configuration="$(docker image inspect "${test_image}")"
 jq -e '.[0].Config | .User == "65532:65532" and .Cmd == ["--config", "/run/auxide/config.toml", "run"]' <<< "${configuration}" >/dev/null
 entrypoint="$(jq -er '.[0].Config.Entrypoint | select(length == 1) | .[0]' <<< "${configuration}")"
@@ -36,6 +46,13 @@ fi
 [[ "${interpreter}" == /nix/store/*/bin/bash ]]
 
 container=(docker run --rm --name "${test_name}" --network none --read-only --cap-drop ALL --security-opt no-new-privileges)
+if [[ -n "${release_tag}" ]]; then
+  version="$(timeout 30 "${container[@]}" "${test_image}" --version)"
+  if [[ "${version}" != "auxide ${release_tag#v}" ]]; then
+    echo "Archive reports '${version}', expected ${release_tag}." >&2
+    exit 1
+  fi
+fi
 # shellcheck disable=SC2016 # These variables belong to the container's shell.
 timeout 30 "${container[@]}" --entrypoint "${interpreter}" "${test_image}" -c '[[ "$EUID" == 65532 && -r "$SSL_CERT_FILE" ]]'
 timeout 30 "${container[@]}" "${test_image}" --help > "${test_directory}/help"
@@ -73,12 +90,23 @@ echo "Container startup, user, certificates, and configuration checks passed."
 
 # Exercise the same setup as a new install. The bot shares the provider's
 # loopback interface, so neither service needs external network access.
-export AUXIDE_IMAGE="${test_image}"
-cp compose.yaml "${test_directory}/"
-cp config.example.toml "${config}"
+cp "${source_directory}/compose.yaml" "${test_directory}/"
+cp "${source_directory}/config.example.toml" "${config}"
 mkdir -m 700 "${test_directory}/secrets"
 printf 'test-only-fake\n' > "${test_directory}/secrets/discord.token"
 chmod 644 "${config}" "${test_directory}/secrets/discord.token"
+if [[ -n "${release_tag}" ]]; then
+  # Check the download's defaults before overriding them for offline use.
+  if ! AUXIDE_IMAGE='' docker compose -f "${test_directory}/compose.yaml" config --format json |
+    jq -e --arg image "${expected_image}" '
+      .services.auxide.image == $image and .services.provider.image == $image
+    ' >/dev/null; then
+    echo "Both Compose services must default to ${expected_image}." >&2
+    exit 1
+  fi
+  echo "Verified the release archive, binary version and Compose references for ${release_tag}."
+fi
+export AUXIDE_IMAGE="${test_image}"
 cat > "${test_directory}/offline.yaml" <<'YAML'
 services:
   provider:

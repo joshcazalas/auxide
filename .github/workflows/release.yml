@@ -101,6 +101,13 @@ jobs:
           nix develop .#release --command ./scripts/build-release-artifacts.sh
           "${RELEASE_TAG}" "${RELEASE_DIRECTORY}"
 
+      # Test the files that will be published while the image's Nix store
+      # paths are still available. No registry login or draft upload yet.
+      - name: Verify the versioned archive and generated Compose file offline
+        run: >-
+          nix develop .#container-test --command ./scripts/test-container.sh
+          "${RELEASE_DIRECTORY}/auxide-oci.tar.gz" "${RELEASE_TAG}"
+
       - name: Verify and stage the draft before pushing the image
         env:
           GH_TOKEN: ${{ github.token }}
