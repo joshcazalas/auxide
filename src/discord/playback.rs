@@ -63,6 +63,7 @@ pub(super) async fn playback_worker(
                         tracing::warn!(%error, guild_id, channel_id, "failed to take a voice channel");
                         let failure = WorkerFailure::Channel {
                             channel_id,
+                            attempt: transition.playback_id,
                             origin: transition.snapshot.text_channel_id,
                             error: error.to_string(),
                         };
@@ -152,10 +153,14 @@ async fn report_failures(
         match failure {
             WorkerFailure::Channel {
                 channel_id,
+                attempt,
                 origin,
                 error,
             } => {
-                give_up_the_channel(guild_id, player, announcer, channel_id, origin, &error).await;
+                give_up_the_channel(
+                    guild_id, player, announcer, channel_id, attempt, origin, &error,
+                )
+                .await;
             }
             WorkerFailure::Track(item, playback_id, error) => {
                 fail_track(guild_id, player, announcer, &item, playback_id, &error).await;
@@ -216,10 +221,11 @@ async fn give_up_the_channel(
     player: &GuildPlayerHandle,
     announcer: &Announcer,
     channel_id: u64,
+    attempt: PlaybackId,
     text_channel_id: Option<u64>,
     error: &str,
 ) {
-    if let Err(error) = player.park_in(channel_id).await {
+    if let Err(error) = player.park_in(channel_id, attempt).await {
         tracing::debug!(%error, guild_id, "the session had already given the channel up");
         return;
     }
@@ -241,6 +247,7 @@ async fn give_up_the_channel(
 enum WorkerFailure {
     Channel {
         channel_id: u64,
+        attempt: PlaybackId,
         origin: Option<u64>,
         error: String,
     },
@@ -332,6 +339,7 @@ async fn start_track(
             tracing::warn!(%error, guild_id, channel_id, "failed to take a voice channel for a track");
             return StartTrackOutcome::Failed(WorkerFailure::Channel {
                 channel_id,
+                attempt: playback_id,
                 origin: Some(item.response_channel_id),
                 error: error.to_string(),
             });

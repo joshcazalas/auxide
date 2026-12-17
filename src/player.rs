@@ -124,7 +124,7 @@ pub enum PlaybackDirective {
     IdleExpired,
 }
 
-/// Identifies one start of a queued track, including repeats and rejoins.
+/// Identifies one bare join or track start, including repeats and rejoins.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PlaybackId(Uuid);
 
@@ -450,7 +450,9 @@ impl GuildPlayer {
                 let _ = reply.send(result);
             }
             PlayerCommand::Park { expected, reply } => {
-                let result = if expected.is_some() && expected != self.voice_channel_id {
+                let result = if expected.is_some_and(|(channel, attempt)| {
+                    self.voice_channel_id != Some(channel) || self.playback_id != attempt
+                }) {
                     Err(PlayerError::NotConnected)
                 } else {
                     self.park()
@@ -845,6 +847,9 @@ impl GuildPlayer {
             // It waits exactly as long as an exhausted queue would.
             self.voice_channel_id = Some(voice_channel_id);
             self.idle_deadline = Some(Instant::now() + self.idle_timeout);
+            // Bare joins also need an identity. A late error must not park
+            // a subsequent attempt to join the same room.
+            self.playback_id = PlaybackId(Uuid::new_v4());
             return Ok(self.transition(PlaybackDirective::Join(voice_channel_id)));
         };
         Ok(self.resume_held(voice_channel_id, current))

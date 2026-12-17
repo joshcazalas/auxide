@@ -373,9 +373,13 @@ impl GuildPlayerHandle {
         *self.target.borrow()
     }
 
-    pub(crate) async fn park_in(&self, channel_id: u64) -> Result<PlayerTransition, PlayerError> {
+    pub(crate) async fn park_in(
+        &self,
+        channel_id: u64,
+        attempt: PlaybackId,
+    ) -> Result<PlayerTransition, PlayerError> {
         self.request(|reply| PlayerCommand::Park {
-            expected: Some(channel_id),
+            expected: Some((channel_id, attempt)),
             reply,
         })
         .await?
@@ -511,7 +515,7 @@ pub(super) enum PlayerCommand {
         reply: oneshot::Sender<Result<PlayerTransition, PlayerError>>,
     },
     Park {
-        expected: Option<u64>,
+        expected: Option<(u64, PlaybackId)>,
         reply: oneshot::Sender<Result<PlayerTransition, PlayerError>>,
     },
     Join {
