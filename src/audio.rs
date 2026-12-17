@@ -159,7 +159,8 @@ impl AudioPipeline {
     ///
     /// # Errors
     ///
-    /// Returns an error for a zero packet limit, unplayable audio, or a timeout.
+    /// Returns an error for a zero packet limit, unplayable audio, an unexpectedly
+    /// short stream, or a timeout.
     pub async fn probe(&self, track: &TrackMetadata, packets: u32) -> Result<AudioProbe> {
         if packets == 0 {
             bail!("the audio probe needs at least one packet");
@@ -167,8 +168,9 @@ impl AudioPipeline {
         let cancellation = CancellationToken::new();
         let _guard = cancellation.clone().drop_guard();
         let (input, health) = self.prepare_bounded(track, cancellation.clone()).await?;
+        let expected = track.duration;
         let decoding = tokio::task::spawn_blocking(move || {
-            decode_sample(input, packets, &cancellation, &health)
+            decode_sample(input, packets, expected, &cancellation, &health)
         });
         time::timeout(PROBE_TIMEOUT, decoding)
             .await
@@ -277,10 +279,12 @@ impl MediaSource for SequentialInput {
 fn decode_sample(
     mut input: Input,
     wanted: u32,
+    expected: Duration,
     cancellation: &CancellationToken,
     health: &StreamHealth,
 ) -> Result<AudioProbe> {
     let parsed = input.parsed_mut().context("audio was not prepared")?;
+    let mut duration = Duration::ZERO;
     let mut probe = AudioProbe {
         packets: 0,
         frames: 0,
@@ -308,11 +312,20 @@ fn decode_sample(
             .decoder
             .decode(&packet)
             .context("failed to decode an audio packet")?;
-        probe.frames += decoded.frames() as u64;
+        let frames = u32::try_from(decoded.frames()).context("oversized audio packet")?;
+        duration += Duration::try_from_secs_f64(f64::from(frames) / f64::from(decoded.spec().rate))
+            .context("invalid audio sample rate")?;
+        probe.frames += u64::from(frames);
         probe.packets += 1;
     }
     if probe.frames == 0 {
         bail!("the stream produced no decoded audio");
+    }
+    // A truncated container can look like ordinary EOF to the parser. Allow
+    // for rounded YouTube metadata and encoder padding. A deliberately capped
+    // sample makes no claim about how long the whole stream lasts.
+    if probe.reached_end && duration + Duration::from_secs(2) < expected {
+        bail!("audio ended early after {duration:?} of an expected {expected:?}");
     }
     Ok(probe)
 }

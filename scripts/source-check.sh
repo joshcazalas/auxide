@@ -33,7 +33,9 @@ readonly PROBE_SEARCH="rick astley never gonna give you up"
 # Every metadata probe passed throughout. Clearing a mebibyte and a half is the
 # smallest thing that would have failed.
 readonly MUST_REACH=$((1536 * 1024))
-readonly PROBE_PACKETS=250
+# Stay past the old cutoff without accidentally decoding a concert or a
+# multi-hour mix. Leave headroom beyond the usual 50 packets per second.
+readonly MIN_SECONDS=120 MAX_SECONDS=300 PROBE_PACKETS=30000
 
 # CI supplies the cached, wrapped Nix executable. Local development continues
 # to use Cargo unless an operator explicitly selects an installed binary.
@@ -63,7 +65,7 @@ check_track_lines() {
     fi
     # A silently null duration is how a playlist expansion would degrade, and
     # the queue refuses a track without one.
-    if [[ ! "${seconds}" =~ ^[0-9]+$ ]] || ((seconds <= 0)); then
+    if ! is_count "${seconds}" || ((seconds == 0)); then
       fail "${what}: no positive duration for '${id}' (got '${seconds}')"
     fi
     if [[ -z "${title}" ]]; then
@@ -130,11 +132,11 @@ check_decode() {
     fail "decode: expected decoded audio within ${PROBE_PACKETS} packets, got '${output}'"
     return
   fi
-  if [[ "${reached_end}" == false ]] && ((packets < PROBE_PACKETS)); then
-    fail "decode: stopped before the packet limit without reaching the end of the track"
+  if [[ "${reached_end}" != true ]]; then
+    fail "decode: stopped at ${packets} packets without reaching the end of ${id}"
     return
   fi
-  printf 'ok   decode (%d packet(s), %d frame(s))\n' "${packets}" "${frames}"
+  printf 'ok   decode (complete track %s, %d packets, %d frames)\n' "${id}" "${packets}" "${frames}"
 }
 
 # Only ever writes to stdout. Counting a failure here would be counting it in
@@ -170,16 +172,16 @@ if output="$(run_probe youtube-search "${PROBE_SEARCH}")"; then
   # drift without confusing a challenge on one famous fixed ID for global
   # breakage.
   candidates="${output}"
-  IFS=$'\t' read -r reachable _ <<<"${candidates}"
+  IFS=$'\t' read -r first_id _ <<<"${candidates}"
 else
   fail "search: the probe exited non-zero"
   report_stderr
 fi
 
 echo "==> Resolving a single video"
-if [[ -z "${reachable:-}" ]]; then
+if [[ -z "${first_id:-}" ]]; then
   fail "inspect: the search named nothing to inspect"
-elif output="$(run_probe youtube-inspect "https://www.youtube.com/watch?v=${reachable}")"; then
+elif output="$(run_probe youtube-inspect "https://www.youtube.com/watch?v=${first_id}")"; then
   check_track_lines inspect "${output}" 1
 else
   fail "inspect: the probe exited non-zero"
@@ -200,9 +202,13 @@ else
 fi
 
 fetch_sample() {
-  local id counts
-  while IFS=$'\t' read -r id _; do
+  local id seconds counts
+  while IFS=$'\t' read -r id seconds _; do
     [[ -n "${id}" ]] || continue
+    if ! is_count "${seconds}" || ((seconds < MIN_SECONDS || seconds > MAX_SECONDS)); then
+      printf 'skip fetch (%s outside %d–%d seconds)\n' "${id}" "${MIN_SECONDS}" "${MAX_SECONDS}"
+      continue
+    fi
     if ! counts="$(run_probe youtube-fetch "https://www.youtube.com/watch?v=${id}")"; then
       fail "fetch: the probe exited non-zero"
       report_stderr
@@ -216,15 +222,16 @@ fetch_sample() {
       return 0
     fi
   done <<<"${candidates:-}"
-  fail "fetch: no search result could exercise ${MUST_REACH} bytes of delivery"
+  fail "fetch: no ${MIN_SECONDS}–${MAX_SECONDS} second result could exercise ${MUST_REACH} bytes of delivery"
 }
 
 echo "==> Fetching the start of a track"
+reachable=''
 fetch_sample
 
-echo "==> Decoding the start of a track"
-if [[ -z "${reachable:-}" ]]; then
-  fail "decode: the search named nothing to decode"
+echo "==> Decoding a whole track"
+if [[ -z "${reachable}" ]]; then
+  echo "skip decode (no eligible track passed the delivery check)"
 elif output="$(run_probe youtube-probe "https://www.youtube.com/watch?v=${reachable}" --packets "${PROBE_PACKETS}")"; then
   check_decode "${output}" "${reachable}"
 else
