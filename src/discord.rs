@@ -50,8 +50,8 @@ use crate::{
     config::{Config, GuildConfig, MAX_VOLUME_PERCENT},
     observability::{ObservabilityServer, ObservabilityState, start_observability},
     player::{
-        Hold, PlaybackDirective, PlayerSnapshot, QueueItem, Release, RepeatMode, ShuffleChange,
-        SkipVerdict,
+        Hold, Placement, PlaybackDirective, PlayerSnapshot, QueueItem, Release, RepeatMode,
+        ShuffleChange, SkipVerdict,
     },
     source::{Playlist, SourceResolver, TrackMetadata, YouTubeResolver},
     suggest::Suggestions,
@@ -465,6 +465,7 @@ impl Announcer {
 
 #[derive(Clone, Debug)]
 struct PendingSearch {
+    placement: Placement,
     created_at: Instant,
     guild_id: u64,
     response_channel_id: u64,
@@ -766,7 +767,7 @@ impl BotRuntime {
         }
         let authorization = self.authorize_command(ctx, command).await?;
         match command.data.name.as_str() {
-            "play" => self.play(ctx, command, authorization).await,
+            "play" | "play-next" => self.play(ctx, command, authorization).await,
             "queue" => self.queue(command, authorization).await,
             "clear" => self.clear(ctx, authorization).await,
             "history" => self.history(command, authorization).await,
@@ -864,23 +865,31 @@ impl BotRuntime {
             .context("join a voice channel before using /play")?;
         let query = query_option(command).context("the required query option was missing")?;
 
+        let placement = if command.data.name == "play-next" {
+            let snapshot = authorization.session.player.snapshot().await?;
+            Placement::Next(snapshot.playback_id, snapshot.voice_channel_id)
+        } else {
+            Placement::Back
+        };
         if let Ok(url) = Url::parse(query) {
-            let result = self.resolver.playlist(&url).await;
-            self.observability.record_source_resolution(result.is_ok());
-            if let Some(playlist) = result? {
-                authorization.confirm_voice(ctx, voice_channel_id)?;
-                return self
-                    .enqueue_playlist(&authorization, voice_channel_id, &url, playlist)
-                    .await
-                    .map(InteractionReply::from);
+            // Single video inspection rejects playlist-only links without expanding them.
+            if placement == Placement::Back {
+                let result = self.resolver.playlist(&url).await;
+                self.observability.record_source_resolution(result.is_ok());
+                if let Some(playlist) = result? {
+                    authorization.confirm_voice(ctx, voice_channel_id)?;
+                    return self
+                        .enqueue_playlist(&authorization, voice_channel_id, &url, playlist)
+                        .await
+                        .map(InteractionReply::from);
+                }
             }
-
             let result = self.resolver.inspect(&url).await;
             self.observability.record_source_resolution(result.is_ok());
             let track = result?;
             authorization.confirm_voice(ctx, voice_channel_id)?;
             return self
-                .enqueue_track(&authorization, voice_channel_id, track)
+                .enqueue_track(&authorization, voice_channel_id, track, placement)
                 .await
                 .map(InteractionReply::from);
         }
@@ -906,6 +915,7 @@ impl BotRuntime {
         searches.insert(
             search_id,
             PendingSearch {
+                placement,
                 created_at: Instant::now(),
                 guild_id: authorization.guild_id,
                 response_channel_id: authorization.response_channel_id,
@@ -950,6 +960,7 @@ impl BotRuntime {
         authorization: &Authorization,
         voice_channel_id: u64,
         track: TrackMetadata,
+        placement: Placement,
     ) -> Result<Announcement> {
         let item = QueueItem::new(
             track.clone(),
@@ -960,7 +971,7 @@ impl BotRuntime {
         let transition = authorization
             .session
             .player
-            .enqueue(item, voice_channel_id)
+            .enqueue_at(item, voice_channel_id, placement)
             .await?;
         let position = transition
             .snapshot
@@ -1010,7 +1021,12 @@ impl BotRuntime {
             // A history entry is a whole track, so this needs no resolution —
             // the media URL is fetched just before it plays, as it always is.
             return self
-                .enqueue_track(&authorization, voice_channel_id, item.track.clone())
+                .enqueue_track(
+                    &authorization,
+                    voice_channel_id,
+                    item.track.clone(),
+                    Placement::Back,
+                )
                 .await
                 .map(InteractionReply::from);
         }
@@ -1638,7 +1654,12 @@ impl BotRuntime {
             .context("the selected result does not exist")?;
         let title = single_line(&track.title, 150);
         let announcement = self
-            .enqueue_track(&authorization, pending.voice_channel_id, track)
+            .enqueue_track(
+                &authorization,
+                pending.voice_channel_id,
+                track,
+                pending.placement,
+            )
             .await?;
         Ok(
             InteractionReply::message(format!("Sent **{title}** to the queue."))

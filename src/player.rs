@@ -18,6 +18,13 @@ use uuid::Uuid;
 
 use crate::{config::MAX_VOLUME_PERCENT, source::TrackMetadata};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Placement {
+    Back,
+    /// Capture the attempt even in an empty queue, and its connected or parked state.
+    Next(PlaybackId, Option<u64>),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueueItem {
     pub queue_id: Uuid,
@@ -361,9 +368,10 @@ impl GuildPlayer {
             PlayerCommand::Enqueue {
                 item,
                 voice_channel_id,
+                placement,
                 reply,
             } => {
-                let result = self.enqueue(*item, voice_channel_id);
+                let result = self.enqueue(*item, voice_channel_id, placement);
                 if let Ok(transition) = &result {
                     self.emit(transition.clone()).await;
                 }
@@ -567,6 +575,7 @@ impl GuildPlayer {
         &mut self,
         item: QueueItem,
         voice_channel_id: u64,
+        placement: Placement,
     ) -> Result<PlayerTransition, PlayerError> {
         if self.len() >= self.max_tracks {
             return Err(PlayerError::QueueFull {
@@ -574,36 +583,34 @@ impl GuildPlayer {
             });
         }
         self.check_voice_channel(voice_channel_id)?;
-        self.text_channel_id = Some(item.response_channel_id);
-        // What decides whether this starts anything is whether the session is
-        // playing, and a session can fail to be playing in two ways. The queue
-        // may be empty, or `/leave` may have parked it: a parked session still
-        // holds the track it was on, but it gave up the channel, so asking
-        // whether a track exists would answer that one is already playing when
-        // nothing is. It would then queue behind a track nobody can hear, on a
-        // connection nobody holds, and report a cheerful position in a queue
-        // that would never advance again.
-        if self.voice_channel_id.is_none()
-            && let Some(current) = self.current.clone()
-        {
-            // `/leave` promised to keep this queue, so coming back to it
-            // resumes what was held and the new track waits its turn.
-            self.pending.push_back(item);
-            return Ok(self.resume_held(voice_channel_id, current));
+        if let Placement::Next(expected, channel) = placement {
+            if self.playback_id != expected || self.voice_channel_id != channel {
+                return Err(PlayerError::TrackChanged);
+            }
+            if self.current.is_some() && (self.shuffle || self.repeat == RepeatMode::Single) {
+                return Err(PlayerError::OrderConflict);
+            }
         }
+        self.text_channel_id = Some(item.response_channel_id);
         if self.current.is_none() {
-            // Only a track that actually starts cancels the countdown. Adding
-            // to a queue that is paused leaves the held session held, and its
-            // hold running.
             self.idle_deadline = None;
             self.voice_channel_id = Some(voice_channel_id);
             self.playback_id = PlaybackId(Uuid::new_v4());
             self.current = Some(item.clone());
-            Ok(self.answered(PlaybackDirective::Play(item)))
-        } else {
-            self.pending.push_back(item);
-            Ok(self.transition(PlaybackDirective::None))
+            return Ok(self.answered(PlaybackDirective::Play(item)));
         }
+
+        match placement {
+            Placement::Next(..) => self.pending.push_front(item),
+            Placement::Back => self.pending.push_back(item),
+        }
+        // A parked queue resumes its original track before any new requests.
+        if self.voice_channel_id.is_none()
+            && let Some(current) = self.current.clone()
+        {
+            return Ok(self.resume_held(voice_channel_id, current));
+        }
+        Ok(self.transition(PlaybackDirective::None))
     }
 
     fn enqueue_all(
@@ -628,7 +635,9 @@ impl GuildPlayer {
         });
         let mut items = items.into_iter();
         let directive = if let Some(first) = items.next() {
-            let directive = self.enqueue(first, voice_channel_id)?.directive;
+            let directive = self
+                .enqueue(first, voice_channel_id, Placement::Back)?
+                .directive;
             if let Some(last) = items.as_slice().last() {
                 self.text_channel_id = Some(last.response_channel_id);
             }
@@ -703,6 +712,7 @@ impl GuildPlayer {
     /// Repeat and shuffle are about a particular queue, and that queue is what
     /// this throws away.
     fn clear(&mut self) {
+        self.playback_id = PlaybackId(Uuid::new_v4());
         self.current = None;
         self.failed_predecessor = None;
         self.pending.clear();
@@ -1131,6 +1141,10 @@ pub enum PlayerError {
     NoSuchPosition { position: usize, waiting: usize },
     #[error("the track is already at that position")]
     SamePosition,
+    #[error("the track changed while choosing what to play next. Please try again")]
+    TrackChanged,
+    #[error("turn off shuffle and repeat-single before using /play-next")]
+    OrderConflict,
 }
 
 #[cfg(test)]

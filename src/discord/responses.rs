@@ -33,7 +33,7 @@ pub(super) fn command_audience(command: &CommandInteraction) -> Audience {
     // query is a link, and `/volume` and `/history` by whether they were given
     // anything to change with. A page number is not one of those.
     let argument = match command.data.name.as_str() {
-        "play" => query_option(command),
+        "play" | "play-next" => query_option(command),
         "volume" => volume_option(command).map(|_| "level"),
         "history" => integer_option(command, "replay").map(|_| "replay"),
         _ => None,
@@ -46,7 +46,9 @@ fn audience_for(command: &str, argument: Option<&str>) -> Audience {
         // A URL is played outright, so the answer is the track. Search terms
         // are answered with candidates, and the choice announces itself once it
         // is made.
-        "play" if argument.is_some_and(|query| Url::parse(query).is_ok()) => Audience::Channel,
+        "play" | "play-next" if argument.is_some_and(|query| Url::parse(query).is_ok()) => {
+            Audience::Channel
+        }
         // Setting the level changes what the room hears; asking what it is does
         // not.
         "volume" | "history" if argument.is_some() => Audience::Channel,
@@ -105,6 +107,11 @@ mod tests {
         assert_eq!(
             audience_for("play", Some("artist and track")),
             Audience::Requester
+        );
+        assert_eq!(audience_for("play-next", Some("song")), Audience::Requester);
+        assert_eq!(
+            audience_for("play-next", Some("https://youtu.be/abcdefghijk")),
+            Audience::Channel
         );
         assert_eq!(audience_for("skip", None), Audience::Channel);
         assert_eq!(audience_for("stop", None), Audience::Channel);

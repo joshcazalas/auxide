@@ -1379,3 +1379,83 @@ async fn moves_use_final_positions_and_leave_the_playing_track_and_votes_alone()
         SkipVerdict::Skipped(_)
     ));
 }
+
+#[tokio::test]
+async fn even_empty_queues_have_a_distinct_identity_after_guild_reinstallation() {
+    let start = || spawn_guild_player(1, 8, 16, 1, Duration::from_secs(60), 50);
+    let (original, _effects, _task) = start();
+    let before = original.snapshot().await.unwrap();
+    original.shutdown().await.unwrap();
+    let (replacement, _effects, _task) = start();
+    let after = replacement.snapshot().await.unwrap();
+    assert!(before.is_empty() && after.is_empty());
+    assert_ne!(before.playback_id, after.playback_id);
+}
+
+#[tokio::test]
+async fn next_choices_cannot_restart_a_session_after_leave_or_stop() {
+    let (player, _effects, _task) = spawn_guild_player(1, 8, 16, 1, Duration::from_secs(60), 50);
+    let empty = Placement::Next(player.snapshot().await.unwrap().playback_id, None);
+    player.enqueue(item(1), 10).await.unwrap();
+    let active = Placement::Next(playing(&player), Some(10));
+    player.park().await.unwrap();
+    assert_eq!(
+        player.enqueue_at(item(2), 10, active).await,
+        Err(PlayerError::TrackChanged)
+    );
+    let parked = Placement::Next(playing(&player), None);
+    let resumed = player.enqueue_at(item(3), 10, parked).await.unwrap();
+    assert_eq!(resumed.snapshot.current, Some(item(1)));
+    assert_eq!(resumed.snapshot.pending, [item(3)]);
+    player.stop().await.unwrap();
+    assert_eq!(
+        player.enqueue_at(item(4), 10, empty).await,
+        Err(PlayerError::TrackChanged)
+    );
+    assert!(player.snapshot().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn next_requests_are_atomic_and_bound_to_the_original_playback() {
+    let (player, _effects, _task) = spawn_guild_player(1, 4, 16, 1, Duration::from_secs(60), 50);
+    player
+        .enqueue_at(
+            item(1),
+            10,
+            Placement::Next(player.snapshot().await.unwrap().playback_id, None),
+        )
+        .await
+        .unwrap();
+    let next = Placement::Next(playing(&player), Some(10));
+    player.enqueue(item(2), 10).await.unwrap();
+    player.hold(Hold::Requested).await.unwrap();
+    for id in [3, 4] {
+        player.enqueue_at(item(id), 10, next).await.unwrap();
+    }
+    let snapshot = player.snapshot().await.unwrap();
+    assert_eq!(snapshot.pending, [item(4), item(3), item(2)]);
+    assert!(snapshot.paused());
+    assert!(matches!(
+        player.enqueue_at(item(5), 10, next).await,
+        Err(PlayerError::QueueFull { .. })
+    ));
+    player.skip().await.unwrap();
+    assert_eq!(player.snapshot().await.unwrap().current, Some(item(4)));
+    assert_eq!(
+        player.enqueue_at(item(6), 10, next).await,
+        Err(PlayerError::TrackChanged)
+    );
+    let next = Placement::Next(playing(&player), Some(10));
+    player.shuffle(ShuffleChange::Enable).await.unwrap();
+    assert_eq!(
+        player.enqueue_at(item(7), 10, next).await,
+        Err(PlayerError::OrderConflict)
+    );
+    player.shuffle(ShuffleChange::Disable).await.unwrap();
+    player.set_repeat(RepeatMode::Single).await.unwrap();
+    assert_eq!(
+        player.enqueue_at(item(8), 10, next).await,
+        Err(PlayerError::OrderConflict)
+    );
+    assert_eq!(player.snapshot().await.unwrap().pending, [item(3), item(2)]);
+}
