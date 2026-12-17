@@ -866,7 +866,8 @@ impl BotRuntime {
         let query = query_option(command).context("the required query option was missing")?;
 
         let placement = if command.data.name == "play-next" {
-            Placement::Next(authorization.session.player.playback_target().0)
+            let snapshot = authorization.session.player.snapshot().await?;
+            Placement::Next(snapshot.playback_id, snapshot.voice_channel_id)
         } else {
             Placement::Back
         };

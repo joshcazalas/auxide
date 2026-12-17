@@ -1381,13 +1381,40 @@ async fn moves_use_final_positions_and_leave_the_playing_track_and_votes_alone()
 }
 
 #[tokio::test]
+async fn next_choices_cannot_restart_a_session_after_leave_or_stop() {
+    let (player, _effects, _task) = spawn_guild_player(1, 8, 16, 1, Duration::from_secs(60), 50);
+    let empty = Placement::Next(player.snapshot().await.unwrap().playback_id, None);
+    player.enqueue(item(1), 10).await.unwrap();
+    let active = Placement::Next(playing(&player), Some(10));
+    player.park().await.unwrap();
+    assert_eq!(
+        player.enqueue_at(item(2), 10, active).await,
+        Err(PlayerError::TrackChanged)
+    );
+    let parked = Placement::Next(playing(&player), None);
+    let resumed = player.enqueue_at(item(3), 10, parked).await.unwrap();
+    assert_eq!(resumed.snapshot.current, Some(item(1)));
+    assert_eq!(resumed.snapshot.pending, [item(3)]);
+    player.stop().await.unwrap();
+    assert_eq!(
+        player.enqueue_at(item(4), 10, empty).await,
+        Err(PlayerError::TrackChanged)
+    );
+    assert!(player.snapshot().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn next_requests_are_atomic_and_bound_to_the_original_playback() {
     let (player, _effects, _task) = spawn_guild_player(1, 4, 16, 1, Duration::from_secs(60), 50);
     player
-        .enqueue_at(item(1), 10, Placement::Next(None))
+        .enqueue_at(
+            item(1),
+            10,
+            Placement::Next(player.snapshot().await.unwrap().playback_id, None),
+        )
         .await
         .unwrap();
-    let next = Placement::Next(Some(playing(&player)));
+    let next = Placement::Next(playing(&player), Some(10));
     player.enqueue(item(2), 10).await.unwrap();
     player.hold(Hold::Requested).await.unwrap();
     for id in [3, 4] {
@@ -1406,7 +1433,7 @@ async fn next_requests_are_atomic_and_bound_to_the_original_playback() {
         player.enqueue_at(item(6), 10, next).await,
         Err(PlayerError::TrackChanged)
     );
-    let next = Placement::Next(Some(playing(&player)));
+    let next = Placement::Next(playing(&player), Some(10));
     player.shuffle(ShuffleChange::Enable).await.unwrap();
     assert_eq!(
         player.enqueue_at(item(7), 10, next).await,
