@@ -74,6 +74,15 @@ pub trait SourceResolver: Send + Sync {
     /// Returns [`SourceError::InvalidRequest`] describing why it was refused.
     fn accepts(&self, url: &Url) -> Result<(), SourceError>;
 
+    /// Checks an imported track offline before its identity is used in the queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unsupported URL or inconsistent source identity.
+    fn validate_import(&self, track: &TrackMetadata) -> Result<(), SourceError> {
+        self.accepts(&track.canonical_url)
+    }
+
     /// Expands a URL that names a list of tracks, or reports that it does not.
     ///
     /// Returning `None` is the ordinary answer for an ordinary link, and it is

@@ -28,8 +28,8 @@ pub(crate) enum Duplicates {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Placement {
     Back,
-    /// The track the requester intended to follow, if any.
-    Next(Option<PlaybackId>),
+    /// Capture the attempt even in an empty queue, and its connected or parked state.
+    Next(PlaybackId, Option<u64>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -457,8 +457,18 @@ impl GuildPlayer {
                 }
                 let _ = reply.send(result);
             }
-            PlayerCommand::Move { from, to, reply } => {
-                let _ = reply.send(self.move_track(from, to));
+            PlayerCommand::Move {
+                from,
+                to,
+                channel,
+                reply,
+            } => {
+                let result = if self.voice_channel_id == Some(channel) {
+                    self.move_track(from, to)
+                } else {
+                    Err(PlayerError::NotConnected)
+                };
+                let _ = reply.send(result);
             }
             PlayerCommand::RemoveRange { from, to, reply } => {
                 let _ = reply.send(self.remove_range(from, to));
@@ -601,8 +611,8 @@ impl GuildPlayer {
             });
         }
         self.check_voice_channel(voice_channel_id)?;
-        if let Placement::Next(expected) = placement {
-            if self.current.as_ref().map(|_| self.playback_id) != expected {
+        if let Placement::Next(expected, channel) = placement {
+            if self.playback_id != expected || self.voice_channel_id != channel {
                 return Err(PlayerError::TrackChanged);
             }
             if self.current.is_some() && (self.shuffle || self.repeat == RepeatMode::Single) {
@@ -645,7 +655,7 @@ impl GuildPlayer {
         }
 
         match placement {
-            Placement::Next(_) => self.pending.push_front(item),
+            Placement::Next(..) => self.pending.push_front(item),
             Placement::Back => self.pending.push_back(item),
         }
         // A parked queue resumes its original track before any new requests.
@@ -834,6 +844,7 @@ impl GuildPlayer {
     /// this throws away.
     fn clear(&mut self) {
         self.scheduled_stop = None;
+        self.playback_id = PlaybackId(Uuid::new_v4());
         self.current = None;
         self.failed_predecessor = None;
         self.pending.clear();
