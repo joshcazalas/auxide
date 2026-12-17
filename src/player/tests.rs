@@ -1488,3 +1488,105 @@ async fn batch_duplicates_are_optional_and_filtered_before_truncation() {
         [item(1), item(2), item(3), item(4)]
     );
 }
+
+#[tokio::test]
+async fn scheduled_end_precedes_repeat_skip_and_failure_recovery() {
+    for event in ["end", "skip", "failure"] {
+        let (player, _effects, _actor) =
+            spawn_guild_player(7, 8, 8, 8, Duration::from_secs(30), 50);
+        player
+            .enqueue_all(vec![item(1), item(2)], 10)
+            .await
+            .unwrap();
+        let stale = playing(&player);
+        player.set_repeat(RepeatMode::Single).await.unwrap();
+        player.track_finished(stale).await.unwrap();
+        let now = playing(&player);
+        assert!(
+            !player
+                .schedule_stop(10, 88, Some(StopWhen::AfterCurrent))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            player.track_finished(stale).await.unwrap().directive,
+            PlaybackDirective::None
+        );
+        let end = match event {
+            "end" => player.track_finished(now).await.unwrap(),
+            "skip" => player.skip().await.unwrap().transition,
+            _ => player.preparation_failed(now, true, true).await.unwrap(),
+        };
+        assert_eq!(end.directive, PlaybackDirective::ScheduledStop);
+        assert_eq!(end.snapshot.text_channel_id, Some(88));
+        assert!(end.snapshot.is_empty());
+        assert_eq!(player.playback_target(), (None, None));
+    }
+}
+
+#[tokio::test]
+async fn a_sleep_timer_can_be_replaced_cancelled_or_expire_during_a_pause() {
+    let (player, mut effects, _actor) = spawn_guild_player(7, 8, 8, 8, Duration::from_secs(30), 50);
+    player
+        .enqueue_all(vec![item(1), item(2)], 10)
+        .await
+        .unwrap();
+    player
+        .schedule_stop(10, 88, Some(StopWhen::AfterCurrent))
+        .await
+        .unwrap();
+    let later = StopWhen::At(Instant::now() + Duration::from_secs(60));
+    assert!(player.schedule_stop(10, 91, Some(later)).await.unwrap());
+    player.track_finished(playing(&player)).await.unwrap();
+    assert_eq!(player.snapshot().await.unwrap().current, Some(item(2)));
+    assert!(player.schedule_stop(10, 88, None).await.unwrap());
+    assert_eq!(
+        player.schedule_stop(10, 88, None).await,
+        Err(PlayerError::NoScheduledStop)
+    );
+    player.hold(Hold::Requested).await.unwrap();
+    player
+        .schedule_stop(10, 92, Some(StopWhen::At(Instant::now())))
+        .await
+        .unwrap();
+    let end = time::timeout(Duration::from_secs(2), async {
+        loop {
+            let effect = effects.recv().await.unwrap();
+            if effect.directive == PlaybackDirective::ScheduledStop {
+                break effect;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(end.snapshot.text_channel_id, Some(92));
+    assert!(end.snapshot.is_empty());
+    assert_eq!(player.playback_target(), (None, None));
+}
+
+#[tokio::test]
+async fn schedules_never_follow_a_move_leave_or_new_session() {
+    let (player, _effects, _actor) = spawn_guild_player(7, 8, 8, 16, Duration::from_secs(30), 50);
+    player
+        .enqueue_all(vec![item(1), item(2)], 10)
+        .await
+        .unwrap();
+    let after = Some(StopWhen::AfterCurrent);
+    player.schedule_stop(10, 90, after).await.unwrap();
+    player.voice_moved(10, Some(11)).await.unwrap();
+    assert_eq!(
+        player.schedule_stop(10, 90, after).await,
+        Err(PlayerError::NotConnected)
+    );
+    assert!(!player.schedule_stop(11, 90, after).await.unwrap());
+    player.park().await.unwrap();
+    player.join(11).await.unwrap();
+    assert!(!player.schedule_stop(11, 90, after).await.unwrap());
+    player.stop().await.unwrap();
+    player
+        .enqueue_all(vec![item(3), item(4)], 11)
+        .await
+        .unwrap();
+    player.track_finished(playing(&player)).await.unwrap();
+    assert_eq!(player.snapshot().await.unwrap().current, Some(item(4)));
+}

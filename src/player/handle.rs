@@ -14,7 +14,7 @@ use tokio::{
 use super::{
     BulkEnqueue, ClearOutcome, Departure, Duplicates, GuildPlayer, Hold, Placement, PlaybackId,
     PlayerError, PlayerSnapshot, PlayerTransition, QueueItem, Release, RemoveOutcome,
-    RemovedTracks, RepeatMode, ShuffleChange, SkipOutcome, SkipVerdict,
+    RemovedTracks, RepeatMode, ShuffleChange, SkipOutcome, SkipVerdict, StopWhen,
 };
 
 #[derive(Clone, Debug)]
@@ -169,6 +169,21 @@ impl GuildPlayerHandle {
     /// Returns an error if the actor has stopped.
     pub async fn skip(&self) -> Result<SkipOutcome, PlayerError> {
         self.request(|reply| PlayerCommand::Skip { reply }).await
+    }
+
+    pub(crate) async fn schedule_stop(
+        &self,
+        channel: u64,
+        origin: u64,
+        when: Option<StopWhen>,
+    ) -> Result<bool, PlayerError> {
+        self.request(|reply| PlayerCommand::ScheduleStop {
+            channel,
+            origin,
+            when,
+            reply,
+        })
+        .await?
     }
 
     /// Clears the current item and all pending items.
@@ -478,6 +493,7 @@ pub fn spawn_guild_player(
         shuffle: false,
         volume_percent,
         idle_deadline: None,
+        scheduled_stop: None,
         idle_timeout,
         random: StdRng::seed_from_u64(shuffle_seed),
         receiver,
@@ -529,6 +545,12 @@ pub(super) enum PlayerCommand {
     RemoveRequester {
         user_id: u64,
         reply: oneshot::Sender<RemovedTracks>,
+    },
+    ScheduleStop {
+        channel: u64,
+        origin: u64,
+        when: Option<StopWhen>,
+        reply: oneshot::Sender<Result<bool, PlayerError>>,
     },
     Stop {
         reply: oneshot::Sender<PlayerTransition>,

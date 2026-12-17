@@ -416,3 +416,39 @@ async fn duplicate_requests_get_a_private_single_use_confirmation() {
     assert_eq!(text.matches("A Resolved Track").count(), 2);
     cancel.cancel();
 }
+
+#[tokio::test]
+async fn stop_scheduling_replies_are_visible_and_plain_stop_still_disconnects() {
+    let (fake, cancellation, _token) = start(FakeVoice::new()).await;
+    command_reply(
+        &fake,
+        "play",
+        vec![string_option("query", "https://youtu.be/aaa")],
+    )
+    .await;
+    for (option, expected) in [
+        (
+            serde_json::json!({"name":"minutes","type":4,"value":30}),
+            "in 30 min",
+        ),
+        (string_option("after", "current"), "replaced"),
+        (
+            serde_json::json!({"name":"cancel","type":5,"value":true}),
+            "cancelled",
+        ),
+    ] {
+        let reply = command_reply(&fake, "stop", vec![option]).await;
+        assert!(
+            reply["content"].as_str().unwrap().contains(expected),
+            "{reply}"
+        );
+    }
+    let stopped = command_reply(&fake, "stop", vec![]).await;
+    assert!(
+        stopped["content"]
+            .as_str()
+            .unwrap()
+            .contains("disconnected")
+    );
+    cancellation.cancel();
+}
