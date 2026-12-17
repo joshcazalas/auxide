@@ -184,27 +184,12 @@ report_stderr() {
 }
 
 echo "==> Searching"
+candidates=''
 if output="$(run_probe youtube-search "${PROBE_SEARCH}")"; then
   check_track_lines search "${output}" 1
-  # Search prepares each result fully rather than returning a flat list, so a
-  # result here is a video YouTube just allowed this runner to resolve. Reuse
-  # one for the direct probes below. This keeps them sensitive to extraction
-  # drift without confusing a challenge on one famous fixed ID for global
-  # breakage.
   candidates="${output}"
-  IFS=$'\t' read -r first_id _ <<<"${candidates}"
 else
   fail "search: the probe exited non-zero"
-  report_stderr
-fi
-
-echo "==> Resolving a single video"
-if [[ -z "${first_id:-}" ]]; then
-  fail "inspect: the search named nothing to inspect"
-elif output="$(run_probe youtube-inspect "https://www.youtube.com/watch?v=${first_id}")"; then
-  check_track_lines inspect "${output}" 1
-else
-  fail "inspect: the probe exited non-zero"
   report_stderr
 fi
 
@@ -222,14 +207,42 @@ else
 fi
 
 fetch_sample() {
-  local id seconds counts
+  local id seconds counts inspected resolved_id url
+  if [[ -z "${candidates}" ]]; then
+    echo "skip inspect and fetch (search returned no candidates)"
+    return
+  fi
   while IFS=$'\t' read -r id seconds _; do
     [[ -n "${id}" ]] || continue
     if ! is_count "${seconds}" || ((seconds < MIN_SECONDS || seconds > MAX_SECONDS)); then
       printf 'skip fetch (%s outside %d–%d seconds)\n' "${id}" "${MIN_SECONDS}" "${MAX_SECONDS}"
       continue
     fi
-    if ! counts="$(run_probe youtube-fetch "https://www.youtube.com/watch?v=${id}")"; then
+    # Flat search can list a video unavailable to this runner. Only skip
+    # explicit per-video restrictions, never a timeout or a failed transfer.
+    url="https://www.youtube.com/watch?v=${id}"
+    if ! inspected="$(run_probe youtube-inspect "${url}")"; then
+      if grep -Eq '^Error: source resolver exited unsuccessfully: (the video is unavailable or private|YouTube requires sign-in or verification|no supported audio format is available)$' "${PROBE_STDERR}"; then
+        echo "skip inspect (${id} unavailable to this runner)"
+        report_stderr
+        continue
+      fi
+      fail "inspect: the probe exited non-zero"
+      report_stderr
+      return
+    fi
+    check_track_lines inspect "${inspected}" 1
+    IFS=$'\t' read -r resolved_id seconds _ <<<"${inspected}"
+    if [[ "${resolved_id}" != "${id}" ]]; then
+      fail "inspect: expected video ${id}"
+      return
+    fi
+    # Listing durations are approximate. Check the selected video too.
+    if ! is_count "${seconds}" || ((seconds < MIN_SECONDS || seconds > MAX_SECONDS)); then
+      echo "skip fetch (${id} outside the duration window after inspection)"
+      continue
+    fi
+    if ! counts="$(run_probe youtube-fetch "${url}")"; then
       fail "fetch: the probe exited non-zero"
       report_stderr
       return
@@ -241,11 +254,11 @@ fetch_sample() {
       # A later success must never hide a failed or partial transfer.
       return 0
     fi
-  done <<<"${candidates:-}"
+  done <<<"${candidates}"
   fail "fetch: no ${MIN_SECONDS}–${MAX_SECONDS} second result could exercise ${MUST_REACH} bytes of delivery"
 }
 
-echo "==> Fetching the start of a track"
+echo "==> Resolving a video and fetching the start of the track"
 reachable=''
 fetch_sample
 

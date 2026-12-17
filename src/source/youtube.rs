@@ -50,7 +50,7 @@ fn extractor_args(config: &YouTubeConfig) -> impl Iterator<Item = String> + '_ {
 /// `automatic_captions` was 496 KB and `formats` 86 KB; the eleven fields below
 /// came to 1.7 KB. Five search results therefore ran past the configured output
 /// bound and failed the whole query before it could be parsed.
-const ENTRY_TEMPLATE: &str = "%(.{id,title,duration,channel,uploader,thumbnail,is_live,live_status,url,protocol,format_id,http_headers,playlist_title,playlist_count})j";
+const ENTRY_TEMPLATE: &str = "%(.{id,title,duration,channel,uploader,thumbnail,thumbnails.-1.url,is_live,live_status,url,protocol,format_id,http_headers,playlist_title,playlist_count})j";
 
 /// List identifiers Auxide refuses to expand.
 ///
@@ -159,21 +159,15 @@ impl YouTubeResolver {
         self.permits.try_acquire_many(2).ok()?.split(1)
     }
 
-    async fn query(
-        &self,
-        target: &str,
-        permit: SemaphorePermit<'_>,
-    ) -> Result<Vec<YtDlpEntry>, SourceError> {
-        // Every caller but the playlist one asks about a single video, and one
-        // of them is `resolve`, which must never follow a list: it fetches the
-        // media for a track already chosen, and quietly resolving a different
-        // one there would be a very hard bug to see.
+    async fn query_video(&self, video: &Url) -> Result<Vec<YtDlpEntry>, SourceError> {
+        // Inspection and playback must resolve only the selected video.
         let args = [
             OsString::from("--no-playlist"),
             OsString::from("--format"),
             OsString::from(AUDIO_FORMAT),
         ];
-        self.run_yt_dlp(target, args, permit).await
+        self.run_yt_dlp(video.as_str(), args, self.permit().await?)
+            .await
     }
 
     /// Lists a playlist's entries without resolving any of them.
@@ -245,11 +239,8 @@ impl YouTubeResolver {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        // A search asks yt-dlp about several videos at once and it reports a
-        // failure status if any single one could not be prepared, which is
-        // routine: two of five results for one ordinary query had no matching
-        // audio format. Treat the status as advisory whenever usable entries
-        // came back, and fall back to its stderr only when none did.
+        // A partially successful listing can exit nonzero. Keep usable
+        // entries and consult stderr only when there are none.
         if entries.is_empty() {
             if output.status.success() {
                 return Err(SourceError::InvalidResponse(
@@ -315,6 +306,7 @@ impl YouTubeResolver {
         let thumbnail_url = entry
             .thumbnail
             .as_deref()
+            .or(entry.list_thumbnail.as_deref())
             .and_then(|value| Url::parse(value).ok())
             .filter(|url| url.scheme() == "https");
 
@@ -340,7 +332,12 @@ impl YouTubeResolver {
             ));
         }
         let target = format!("ytsearch{}:{query}", self.config.search_results);
-        let entries = self.query(&target, permit).await?;
+        // The picker and autocomplete need only the listing. Resolving an
+        // audio stream for every result spends one deadline on up to ten
+        // extractions, and playback must resolve the chosen track afresh.
+        let entries = self
+            .run_yt_dlp(&target, [OsString::from("--flat-playlist")], permit)
+            .await?;
         self.playable_metadata(&entries)
     }
 }
@@ -372,7 +369,7 @@ impl SourceResolver for YouTubeResolver {
 
     async fn inspect(&self, url: &Url) -> Result<TrackMetadata, SourceError> {
         let video = Self::video_url(url)?;
-        let entries = self.query(video.as_str(), self.permit().await?).await?;
+        let entries = self.query_video(&video).await?;
         self.metadata(&entries[0])
     }
 
@@ -416,7 +413,7 @@ impl SourceResolver for YouTubeResolver {
 
     async fn resolve(&self, track: &TrackMetadata) -> Result<ResolvedAudio, SourceError> {
         let video = Self::video_url(&track.canonical_url)?;
-        let entries = self.query(video.as_str(), self.permit().await?).await?;
+        let entries = self.query_video(&video).await?;
         let entry = &entries[0];
         let fresh_metadata = self.metadata(entry)?;
         if fresh_metadata.source_id != track.source_id {
@@ -478,6 +475,9 @@ struct YtDlpEntry {
     channel: Option<String>,
     uploader: Option<String>,
     thumbnail: Option<String>,
+    // Flat results expose a list. Request only its last thumbnail.
+    #[serde(rename = "thumbnails.-1.url")]
+    list_thumbnail: Option<String>,
     is_live: Option<bool>,
     live_status: Option<String>,
     url: Option<String>,
@@ -763,6 +763,59 @@ mod tests {
                 Err(SourceError::InvalidRequest(_))
             ));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn search_and_suggestions_list_candidates_but_playback_resolves_one_video() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("yt-dlp");
+        fs::write(&executable, r#"#!/bin/sh
+set -eu
+flat=no
+format=no
+single=no
+while [ "$1" != "--" ]; do
+  case "$1" in
+    --flat-playlist) flat=yes ;;
+    --format) format=yes ;;
+    --no-playlist) single=yes ;;
+    --print) case "$2" in *thumbnails.-1.url*) ;; *) exit 1 ;; esac ;;
+  esac
+  shift
+done
+case "$2" in
+  'ytsearch3:some music')
+    [ "$flat:$format:$single" = yes:no:no ]
+    echo '{"id":"aaaaaaaaaaa","title":"Live","live_status":"is_live","duration":200}'
+    echo '{"id":"bbbbbbbbbbb","title":"Song","duration":214,"thumbnails.-1.url":"https://i.ytimg.com/art.jpg"}'
+    echo '{"id":"ccccccccccc","title":"Too long","duration":3600}' ;;
+  'https://www.youtube.com/watch?v=bbbbbbbbbbb')
+    [ "$flat:$format:$single" = no:yes:yes ]
+    echo '{"id":"bbbbbbbbbbb","title":"Song","duration":213,"url":"https://media.googlevideo.com/audio","protocol":"https","format_id":"251"}' ;;
+  *) exit 1 ;;
+esac
+"#).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut source = resolver(300);
+        source.config.yt_dlp_path = executable;
+        source.config.search_results = 3;
+        let tracks = source.search("some music").await.unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(source.suggest("some music").await.unwrap().unwrap(), tracks);
+        let song = &tracks[0];
+        assert_eq!(song.source_id, "bbbbbbbbbbb");
+        assert_eq!(
+            song.thumbnail_url.as_ref().unwrap().as_str(),
+            "https://i.ytimg.com/art.jpg"
+        );
+        let inspected = source.inspect(&song.canonical_url).await.unwrap();
+        assert_eq!(inspected.duration, Duration::from_secs(213));
+        let audio = source.resolve(song).await.unwrap();
+        assert_eq!(audio.metadata, inspected);
+        assert_eq!(audio.byte_format(), Some("251"));
     }
 
     #[test]
