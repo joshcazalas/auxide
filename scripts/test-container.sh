@@ -84,7 +84,12 @@ services:
   provider:
     network_mode: none
 YAML
-"${compose[@]}" config --quiet
+# Check the effective network settings before starting the real bot. It
+# must share the provider's isolated loopback even if compose.yaml changes.
+"${compose[@]}" config --format json | jq -e '
+  .services.provider.network_mode == "none" and
+  .services.auxide.network_mode == "service:provider"
+' >/dev/null
 timeout 60 "${compose[@]}" run --rm --pull never auxide check-config
 timeout 30 "${compose[@]}" run --rm --pull never --entrypoint /bin/node auxide -e "
   const token = require('fs').readFileSync('/run/credentials/auxide.service/discord-token', 'utf8');
@@ -97,3 +102,23 @@ timeout 30 "${compose[@]}" run --rm --pull never --entrypoint /bin/node auxide -
       fs.existsSync('/run/auxide/config.toml')) process.exit(1);
 "
 echo "Compose configuration, provider health, and token isolation checks passed."
+
+expect_startup_failure() {
+  local expected="$1" status=0 output="${test_directory}/startup"
+  # No command override. Exercise the packaged entrypoint and default run
+  # command with the same configuration and mounts as a new installation.
+  timeout 30 "${compose[@]}" run --rm --pull never auxide >"${output}" 2>&1 || status=$?
+  if grep -Fq 'test-only-fake' "${output}"; then
+    echo "Bot startup disclosed the test credential." >&2
+    exit 1
+  fi
+  if [[ "${status}" != 1 ]] || ! grep -Fq "${expected}" "${output}"; then
+    echo "Expected startup to report '${expected}', got exit ${status}." >&2
+    exit 1
+  fi
+}
+
+expect_startup_failure 'failed to identify the Discord application behind this token'
+: > "${test_directory}/secrets/discord.token"
+expect_startup_failure 'secret file /run/credentials/auxide.service/discord-token is empty'
+echo "Packaged startup read the mounted credential and reached application lookup offline."
