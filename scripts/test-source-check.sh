@@ -22,16 +22,22 @@ fi
 case "${command}" in
 youtube-search|youtube-inspect)
   printf 'abcdefghijk\t60\tA playable track\n'
+  if [[ "${command}" == youtube-search && -n "${PROBE_TEST_SECOND:-}" ]]; then
+    printf 'other_video\t180\tAnother track\n'
+  fi
   ;;
 youtube-playlist)
   printf 'A playlist: 2 playable\nabcdefghijk\t60\tFirst track\nother_video\t30\tSecond track\n'
   ;;
 youtube-fetch)
-  [[ "$1" == 'https://www.youtube.com/watch?v=abcdefghijk' ]] || exit 91
-  printf '%s\n' "${PROBE_TEST_FETCH}"
+  case "$1" in
+    'https://www.youtube.com/watch?v=abcdefghijk') printf '%s\n' "${PROBE_TEST_FETCH}" ;;
+    'https://www.youtube.com/watch?v=other_video') printf '%s\n' "${PROBE_TEST_SECOND}" ;;
+    *) exit 91 ;;
+  esac
   ;;
 youtube-probe)
-  [[ $# == 3 && "$1" == 'https://www.youtube.com/watch?v=abcdefghijk' && "$2" == --packets && "$3" == 250 ]] || exit 92
+  [[ $# == 3 && "$1" == "https://www.youtube.com/watch?v=${PROBE_TEST_ID:-abcdefghijk}" && "$2" == --packets && "$3" == 250 ]] || exit 92
   printf '%s\n' "${PROBE_TEST_DECODE}"
   ;;
 *) exit 93 ;;
@@ -76,7 +82,12 @@ check() {
 
 check pass 'delivered sample and decoded packet limit'
 check pass 'unknown content length' PROBE_TEST_FETCH=$'1572864\t'
-check pass 'complete short track' PROBE_TEST_FETCH=$'100\t100'
+check fetch 'complete short track alone' PROBE_TEST_FETCH=$'100\t100'
+check fetch 'all tracks short' PROBE_TEST_FETCH=$'100\t100' PROBE_TEST_SECOND=$'200\t200'
+check fetch 'partial transfer is final' PROBE_TEST_FETCH=$'99\t100' PROBE_TEST_SECOND=$'2097152\t4194304'
+check fetch 'partial transfer after short track' PROBE_TEST_FETCH=$'100\t100' PROBE_TEST_SECOND=$'1048576\t4194304'
+check pass 'second track meets threshold and decodes' PROBE_TEST_FETCH=$'100\t100' \
+  PROBE_TEST_SECOND=$'1572864\t4194304' PROBE_TEST_ID=other_video PROBE_TEST_DECODE=$'other_video\t250\t240000\tfalse'
 check pass 'exact threshold' PROBE_TEST_FETCH=$'1572864\t1572864'
 check pass 'decoded short track reaches EOF' PROBE_TEST_DECODE=$'abcdefghijk\t8\t7680\ttrue'
 check pass 'EOF at packet limit' PROBE_TEST_DECODE=$'abcdefghijk\t250\t240000\ttrue'
