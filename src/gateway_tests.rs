@@ -18,7 +18,7 @@ use crate::{
     discord::{Overrides, run_with},
     fake_discord::{FakeDiscord, string_option},
     source::{Playlist, ResolvedAudio, SourceError, SourceResolver, TrackMetadata},
-    voice::fake::FakeVoice,
+    voice::fake::{FakeVoice, VoiceAction},
 };
 
 /// A source that answers from memory, so no test reaches yt-dlp.
@@ -85,14 +85,14 @@ listen_address = "127.0.0.1:0"
 }
 
 /// Starts the real runtime against the fake, and hands back both.
-async fn start() -> (Arc<FakeDiscord>, CancellationToken, tempfile::NamedTempFile) {
+async fn start(voice: FakeVoice) -> (Arc<FakeDiscord>, CancellationToken, tempfile::NamedTempFile) {
     let mut token = tempfile::NamedTempFile::new().expect("a token file");
     std::io::Write::write_all(&mut token, b"not-a-real-token").expect("the token is written");
     let fake = FakeDiscord::start().await.expect("the fake Discord starts");
     let cancellation = CancellationToken::new();
     let overrides = Overrides {
         source: Some(Arc::new(StubSource)),
-        voice: Some(Arc::new(FakeVoice::new())),
+        voice: Some(Arc::new(voice)),
         api_base: Some(fake.api_base.clone()),
     };
 
@@ -122,7 +122,7 @@ async fn deferral_for(
     name: &str,
     options: Vec<serde_json::Value>,
 ) -> crate::fake_discord::Recorded {
-    let (fake, cancellation, _token) = start().await;
+    let (fake, cancellation, _token) = start(FakeVoice::new()).await;
     let started = fake.requests().len();
     fake.dispatch("INTERACTION_CREATE", fake.command(name, options));
     fake.settle(started + 1)
@@ -140,21 +140,43 @@ async fn deferral_for(
 
 #[tokio::test]
 async fn a_url_answers_the_room() {
-    // A URL is played outright, so the answer is the track and the room sees
-    // it. Ephemerality is fixed the moment this acknowledgement is sent and
-    // cannot be revisited, which is why it is decided before any work happens.
-    let deferral = deferral_for(
-        "play",
-        vec![string_option(
-            "query",
-            "https://www.youtube.com/watch?v=aaa",
-        )],
-    )
-    .await;
-    assert!(
-        !deferral.is_ephemeral(),
-        "a URL answered only the requester"
+    let voice = FakeVoice::new();
+    let (fake, cancellation, _token) = start(voice.clone()).await;
+    let started = fake.requests().len();
+    fake.dispatch(
+        "INTERACTION_CREATE",
+        fake.command(
+            "play",
+            vec![string_option(
+                "query",
+                "https://www.youtube.com/watch?v=abcdefghijk",
+            )],
+        ),
     );
+    fake.settle(started + 2).await.unwrap();
+    let requests = fake.requests_since(started);
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.callback_type() == Some(5) && !r.is_ephemeral())
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.method == "PATCH" && r.body["embeds"][0]["title"] == "A Resolved Track"),
+        "{requests:?}"
+    );
+
+    // The worker stops any previous track before starting the resolved one.
+    time::timeout(Duration::from_secs(5), voice.settle(2))
+        .await
+        .unwrap();
+    assert!(voice.actions().contains(&VoiceAction::Played {
+        channel_id: crate::fake_discord::VOICE_CHANNEL_ID,
+        source_id: "aaa".to_owned(),
+        volume_percent: 50,
+    }));
+    cancellation.cancel();
 }
 
 #[tokio::test]
@@ -170,7 +192,7 @@ async fn a_search_answers_only_the_requester() {
 
 #[tokio::test]
 async fn a_refused_public_command_withdraws_its_placeholder_and_answers_privately() {
-    let (fake, cancellation, _token) = start().await;
+    let (fake, cancellation, _token) = start(FakeVoice::new()).await;
 
     // `/skip` answers the room, so its placeholder is already public by the
     // time it fails — and it fails, because nothing is playing.
@@ -207,7 +229,7 @@ async fn a_refused_public_command_withdraws_its_placeholder_and_answers_privatel
 
 #[tokio::test]
 async fn a_lookup_never_answers_the_room() {
-    let (fake, cancellation, _token) = start().await;
+    let (fake, cancellation, _token) = start(FakeVoice::new()).await;
 
     let started = fake.requests().len();
     fake.dispatch("INTERACTION_CREATE", fake.command("queue", Vec::new()));
