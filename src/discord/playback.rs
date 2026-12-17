@@ -114,6 +114,7 @@ pub(super) async fn playback_worker(
                         transition.playback_id,
                         volume,
                         transition.start_is_answered,
+                        transition.snapshot.paused(),
                     )
                     .await
                     {
@@ -270,13 +271,13 @@ async fn start_track(
     volume: f32,
     // Whether the command that queued this track is already naming it.
     start_is_answered: bool,
+    mut paused: bool,
 ) -> StartTrackOutcome {
     // Preparing reaches the network and takes seconds, so a skip arriving in
     // the middle of it has to be able to supersede the track being prepared.
     let preparation = voice.prepare(&item.track);
     tokio::pin!(preparation);
     let mut ready = None;
-    let mut paused = false;
     let mut volume = volume;
     let prepared = loop {
         if !paused && let Some(input) = ready.take() {

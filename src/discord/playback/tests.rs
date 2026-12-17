@@ -354,6 +354,7 @@ async fn controls_during_preparation_apply_to_the_track_being_started() {
         player.playback_target().0.unwrap(),
         0.5,
         true,
+        false,
     );
     tokio::pin!(start);
     assert!(
