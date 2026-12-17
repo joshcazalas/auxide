@@ -29,8 +29,8 @@ pub(crate) enum Duplicates {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Placement {
     Back,
-    /// The track the requester intended to follow, if any.
-    Next(Option<PlaybackId>),
+    /// Capture the attempt even in an empty queue, and its connected or parked state.
+    Next(PlaybackId, Option<u64>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -460,8 +460,18 @@ impl GuildPlayer {
                 }
                 let _ = reply.send(result);
             }
-            PlayerCommand::Move { from, to, reply } => {
-                let _ = reply.send(self.move_track(from, to));
+            PlayerCommand::Move {
+                from,
+                to,
+                channel,
+                reply,
+            } => {
+                let result = if self.voice_channel_id == Some(channel) {
+                    self.move_track(from, to)
+                } else {
+                    Err(PlayerError::NotConnected)
+                };
+                let _ = reply.send(result);
             }
             PlayerCommand::RemoveRange { from, to, reply } => {
                 let _ = reply.send(self.remove_range(from, to));
@@ -553,11 +563,7 @@ impl GuildPlayer {
             PlayerCommand::VoiceMoved { from, to, reply } => {
                 if self.voice_channel_id == Some(from) {
                     if let Some(channel) = to {
-                        if channel != from {
-                            self.scheduled_stop = None;
-                            self.votes.clear();
-                        }
-                        self.voice_channel_id = Some(channel);
+                        self.take_channel(channel);
                         self.publish_target();
                     } else if let Ok(transition) = self.park() {
                         self.emit(transition).await;
@@ -611,10 +617,13 @@ impl GuildPlayer {
             });
         }
         self.check_voice_channel(voice_channel_id)?;
-        if let Placement::Next(expected) = placement {
+        if let Placement::Next(expected, channel) = placement {
             self.require_manual_order()?;
-            if self.current.as_ref().map(|_| self.playback_id) != expected {
+            if self.playback_id != expected || self.voice_channel_id != channel {
                 return Err(PlayerError::TrackChanged);
+            }
+            if self.after_current() {
+                return Err(PlayerError::StoppingAfterCurrent);
             }
             if self.current.is_some() && (self.shuffle || self.repeat == RepeatMode::Single) {
                 return Err(PlayerError::OrderConflict);
@@ -649,14 +658,14 @@ impl GuildPlayer {
         self.text_channel_id = Some(item.response_channel_id);
         if self.current.is_none() {
             self.idle_deadline = None;
-            self.voice_channel_id = Some(voice_channel_id);
+            self.take_channel(voice_channel_id);
             self.playback_id = PlaybackId(Uuid::new_v4());
             self.current = Some(item.clone());
             return Ok(self.answered(PlaybackDirective::Play(item)));
         }
 
         match placement {
-            Placement::Next(_) => self.pending.push_front(item),
+            Placement::Next(..) => self.pending.push_front(item),
             Placement::Back => self.pending.push_back(item),
         }
         self.rotate_requesters();
@@ -728,6 +737,16 @@ impl GuildPlayer {
             refused: offered - accepted - skipped_duplicates,
             transition: self.transition(directive),
         })
+    }
+
+    // A refill or bare join during the idle window can move us before
+    // Discord reports the move. Only the original room owns its timer.
+    fn take_channel(&mut self, channel: u64) {
+        if self.voice_channel_id != Some(channel) {
+            self.votes.clear();
+            self.scheduled_stop = None;
+        }
+        self.voice_channel_id = Some(channel);
     }
 
     fn check_voice_channel(&self, voice_channel_id: u64) -> Result<(), PlayerError> {
@@ -850,6 +869,7 @@ impl GuildPlayer {
     /// this throws away.
     fn clear(&mut self) {
         self.scheduled_stop = None;
+        self.playback_id = PlaybackId(Uuid::new_v4());
         self.current = None;
         self.failed_predecessor = None;
         self.pending.clear();
@@ -1032,7 +1052,7 @@ impl GuildPlayer {
         let Some(current) = self.current.clone() else {
             // Nothing to play, so this is somebody asking Auxide to be present.
             // It waits exactly as long as an exhausted queue would.
-            self.voice_channel_id = Some(voice_channel_id);
+            self.take_channel(voice_channel_id);
             self.idle_deadline = Some(Instant::now() + self.idle_timeout);
             // Bare joins also need an identity. A late error must not park
             // a subsequent attempt to join the same room.
@@ -1052,7 +1072,7 @@ impl GuildPlayer {
     /// or `clear`, which is why it has to say so itself.
     fn resume_held(&mut self, voice_channel_id: u64, current: QueueItem) -> PlayerTransition {
         self.playback_id = PlaybackId(Uuid::new_v4());
-        self.voice_channel_id = Some(voice_channel_id);
+        self.take_channel(voice_channel_id);
         self.hold = None;
         self.idle_deadline = None;
         self.votes.clear();
@@ -1292,6 +1312,8 @@ pub enum PlayerError {
     NotConnected,
     #[error("there is no scheduled stop to cancel")]
     NoScheduledStop,
+    #[error("a stop is scheduled after this track. Cancel it before using /play-next")]
+    StoppingAfterCurrent,
     #[error("Auxide is already in that voice channel")]
     AlreadyConnected,
     #[error("volume must be between 1 and {max_percent}")]

@@ -317,7 +317,7 @@ concurrently, and run every control command. Acceptance requires:
    skipped, even on repeat. `/stop minutes:30` counts down across tracks and pauses (1–1440
    minutes). Either replaces the previous schedule. `/stop cancel:true` cancels it. The
    idle timeout still applies and may fire first. Leaving voice, changing voice channels
-   or restarting clears the schedule.
+   or restarting clears the schedule. Cancel an after-current stop before using `/play-next`.
 7. when the last listener leaves, playback pauses until someone returns. A manual `/pause`
    requires `/resume` even if listeners rejoin. Both pauses use the same idle timeout. If it
    expires, Auxide clears the queue and leaves. `/volume` changes the level for the current

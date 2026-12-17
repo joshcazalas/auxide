@@ -360,6 +360,16 @@ impl SourceResolver for YouTubeResolver {
         Self::video_url(url).map(|_| ())
     }
 
+    fn validate_import(&self, track: &TrackMetadata) -> Result<(), SourceError> {
+        let video = Self::video_url(&track.canonical_url)?;
+        if video != canonical_url("watch", "v", &track.source_id) {
+            return Err(SourceError::InvalidRequest(
+                "imported video ID does not match its link".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn inspect(&self, url: &Url) -> Result<TrackMetadata, SourceError> {
         let video = Self::video_url(url)?;
         let entries = self.query(video.as_str(), self.permit().await?).await?;
@@ -636,6 +646,24 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn imported_ids_must_match_the_video_even_across_link_formats() {
+        let resolver = resolver(600);
+        let mut track = TrackMetadata {
+            canonical_url: Url::parse("https://youtu.be/hLOheGDwD_0?t=10").unwrap(),
+            source_id: "hLOheGDwD_0".to_owned(),
+            title: "Song".to_owned(),
+            channel: None,
+            duration: Duration::from_secs(60),
+            thumbnail_url: None,
+        };
+        resolver.validate_import(&track).unwrap();
+        track.canonical_url = Url::parse("https://www.youtube.com/watch?v=hLOheGDwD_0").unwrap();
+        resolver.validate_import(&track).unwrap();
+        track.source_id = "anotherSong".to_owned();
+        assert!(resolver.validate_import(&track).is_err());
     }
 
     #[test]
