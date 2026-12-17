@@ -15,7 +15,8 @@ use std::{any::Any, fmt::Write as _, sync::Arc};
 use async_trait::async_trait;
 use serenity::model::id::{ChannelId, GuildId};
 use songbird::{
-    Call, Event, EventContext, EventHandler as VoiceEventHandler, Songbird, TrackEvent,
+    Call, CoreEvent, Event, EventContext, EventHandler as VoiceEventHandler, Songbird, TrackEvent,
+    events::context_data::{DisconnectKind, DisconnectReason},
     input::Input,
     tracks::{PlayMode, TrackHandle},
 };
@@ -28,10 +29,12 @@ use crate::{
     source::TrackMetadata,
 };
 
-/// Told once when the track it was given to finishes.
+/// Reports outcomes for a particular playback attempt. A driver can give up
+/// without ever producing a track end.
 #[async_trait]
 pub trait TrackEnded: Send + Sync + 'static {
     async fn ended(&self, result: Result<(), String>);
+    async fn disconnected(&self, channel_id: u64);
 }
 
 /// Everything the playback worker does to a voice channel.
@@ -313,6 +316,25 @@ impl VoiceGateway for SongbirdGateway {
         let (prepared, health): (Input, StreamHealth) = prepared.take();
         let cancel = health.cancel_on_drop();
         let call = self.connect(channel_id).await?;
+        {
+            let mut call = call.lock().await;
+            // Auxide owns this call's only global listener. Replace it on
+            // each attempt so a long playlist never accumulates callbacks.
+            // Track completion handlers are local to their tracks.
+            let session_id = call
+                .current_connection()
+                .ok_or_else(|| VoiceError::Join("voice session ended during join".into()))?
+                .session_id
+                .clone();
+            call.remove_all_global_events();
+            call.add_global_event(
+                Event::Core(CoreEvent::DriverDisconnect),
+                DriverLost {
+                    session_id,
+                    ended: Arc::clone(&ended),
+                },
+            );
+        }
         let track = playback_track(prepared, volume, EndedEvent { health, ended });
         let handle = {
             let mut call = call.lock().await;
@@ -385,6 +407,36 @@ pub(crate) fn playback_track(
     track
 }
 
+struct DriverLost {
+    session_id: String,
+    ended: Arc<dyn TrackEnded>,
+}
+
+fn terminal_disconnect(kind: DisconnectKind, reason: Option<DisconnectReason>) -> bool {
+    // Initial join failures are already returned directly by connect().
+    matches!(kind, DisconnectKind::Reconnect | DisconnectKind::Runtime)
+        && !matches!(
+            reason,
+            None | Some(DisconnectReason::Requested | DisconnectReason::AttemptDiscarded)
+        )
+}
+
+#[async_trait]
+impl VoiceEventHandler for DriverLost {
+    async fn act(&self, context: &EventContext<'_>) -> Option<Event> {
+        if let EventContext::DriverDisconnect(data) = context
+            && data.session_id == self.session_id
+            && terminal_disconnect(data.kind, data.reason)
+        {
+            let ended = Arc::clone(&self.ended);
+            let channel = data.channel_id.0.get();
+            tokio::spawn(async move { ended.disconnected(channel).await });
+            return Some(Event::Cancel);
+        }
+        None
+    }
+}
+
 /// Bridges Songbird's completion event onto [`TrackEnded`].
 struct EndedEvent {
     health: StreamHealth,
@@ -437,6 +489,21 @@ mod tests {
         async fn ended(&self, result: Result<(), String>) {
             self.0.send(result).unwrap();
         }
+
+        async fn disconnected(&self, _: u64) {
+            panic!("unexpected disconnect");
+        }
+    }
+
+    #[test]
+    fn only_unexpected_losses_after_join_require_recovery() {
+        use super::{DisconnectKind::*, DisconnectReason::*, terminal_disconnect};
+        assert!(terminal_disconnect(Reconnect, Some(TimedOut)));
+        assert!(terminal_disconnect(Runtime, Some(WsClosed(None))));
+        assert!(!terminal_disconnect(Connect, Some(Io)));
+        assert!(!terminal_disconnect(Runtime, None));
+        assert!(!terminal_disconnect(Runtime, Some(Requested)));
+        assert!(!terminal_disconnect(Reconnect, Some(AttemptDiscarded)));
     }
 
     #[test]
