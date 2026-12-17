@@ -69,6 +69,12 @@ impl Suggestions {
 
     /// What to offer for a query, right now, without waiting for anything.
     pub async fn for_query(&self, query: &str) -> Vec<(String, String)> {
+        // Links belong to /play's URL validator. Never send query parameters
+        // to a search provider while someone is still entering a link.
+        let query = query.trim();
+        if url::Url::parse(query).is_ok() || query.starts_with("//") || query.contains("://") {
+            return Vec::new();
+        }
         let Some(key) = normalize(query) else {
             return Vec::new();
         };
@@ -257,6 +263,21 @@ mod tests {
             delay,
         };
         (Suggestions::new(Arc::new(source)), searches)
+    }
+
+    #[tokio::test]
+    async fn pasted_links_never_warm_the_search_cache() {
+        let (suggestions, searches) = counting(Duration::ZERO);
+        for link in [
+            " https://youtu.be/abc?si=private ",
+            "https://example.org/list?token=private",
+            "//example.org/file?key=private",
+            "https://[invalid?token=private",
+        ] {
+            assert_eq!(suggestions.for_query(link).await, []);
+            tokio::task::yield_now().await;
+            assert_eq!(searches.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]
