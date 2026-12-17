@@ -802,7 +802,7 @@ impl BotRuntime {
             "stop" => self.stop(ctx, authorization).await,
             "shuffle" => self.shuffle(ctx, command, authorization).await,
             "repeat" => self.repeat(ctx, command, authorization).await,
-            "now-playing" => self.now_playing(authorization).await,
+            "now-playing" => Self::now_playing(&authorization.session).await,
             "pause" => self.set_paused(ctx, authorization, true).await,
             "resume" => self.set_paused(ctx, authorization, false).await,
             "volume" => self.volume(ctx, command, authorization).await,
@@ -887,7 +887,8 @@ impl BotRuntime {
         let query = query_option(command).context("the required query option was missing")?;
 
         let placement = if command.data.name == "play-next" {
-            Placement::Next(authorization.session.player.playback_target().0)
+            let snapshot = authorization.session.player.snapshot().await?;
+            Placement::Next(snapshot.playback_id, snapshot.voice_channel_id)
         } else {
             Placement::Back
         };
@@ -1343,7 +1344,14 @@ impl BotRuntime {
                 .context("both waiting positions are required")
         };
         let (from, to) = (position("from")?, position("to")?);
-        let snapshot = authorization.session.player.move_track(from, to).await?;
+        let channel = authorization
+            .voice_channel_id
+            .context("join Auxide's voice channel")?;
+        let snapshot = authorization
+            .session
+            .player
+            .move_track(from, to, channel)
+            .await?;
         let title = single_line(&snapshot.pending[to - 1].track.title, 150);
         let note = if snapshot.shuffle {
             " Shuffle is on, so playback order is random."
@@ -1374,12 +1382,11 @@ impl BotRuntime {
         )))
     }
 
-    async fn now_playing(&self, authorization: Authorization) -> Result<InteractionReply> {
-        let snapshot = authorization.session.player.snapshot().await?;
+    async fn now_playing(session: &GuildSession) -> Result<InteractionReply> {
+        let snapshot = session.player.snapshot().await?;
         let Some(item) = &snapshot.current else {
             return Ok(InteractionReply::message("Nothing is playing."));
         };
-        let session = &authorization.session;
         let (heading, elapsed) = if snapshot.voice_channel_id.is_none() {
             ("Queue parked", None)
         } else {
@@ -1390,7 +1397,9 @@ impl BotRuntime {
             .await
             .ok()
             .flatten();
-            if session.player.playback_target().0 != Some(snapshot.playback_id) {
+            if session.player.playback_target()
+                != (Some(snapshot.playback_id), snapshot.voice_channel_id)
+            {
                 return Ok(InteractionReply::message(
                     "The track changed. Run `/now-playing` again.",
                 ));
@@ -2374,6 +2383,48 @@ mod tests {
             channel: Some("Example Channel".to_owned()),
             duration: Duration::from_secs(120),
             thumbnail_url: Some(Url::parse("https://i.ytimg.com/example.jpg").unwrap()),
+        }
+    }
+
+    #[tokio::test]
+    async fn progress_read_during_leave_or_replacement_cannot_describe_the_old_attempt() {
+        let (player, _effects, _task) =
+            crate::player::spawn_guild_player(1, 8, 8, 1, Duration::from_secs(60), 50);
+        let voice = Arc::new(crate::voice::fake::FakeVoice::new());
+        let session = GuildSession {
+            player: player.clone(),
+            voice: voice.clone(),
+        };
+        player
+            .enqueue_all(
+                vec![
+                    QueueItem::new(track("a"), 1, 2),
+                    QueueItem::new(track("b"), 1, 2),
+                ],
+                10,
+            )
+            .await
+            .unwrap();
+        // No active mixer handle yet. Duration is still available.
+        let reply = BotRuntime::now_playing(&session).await.unwrap();
+        let card = serde_json::to_value(&reply.embeds[0]).unwrap();
+        assert_eq!(card["fields"][0]["name"], "Duration");
+        for leave in [false, true] {
+            let gate = Arc::new(tokio::sync::Barrier::new(2));
+            voice.delay_position(gate.clone());
+            let change = async {
+                gate.wait().await;
+                if leave {
+                    player.park().await.unwrap();
+                } else {
+                    player.skip().await.unwrap();
+                }
+                gate.wait().await;
+            };
+            let (reply, ()) = tokio::join!(BotRuntime::now_playing(&session), async {
+                time::timeout(Duration::from_secs(2), change).await.unwrap()
+            });
+            assert!(reply.unwrap().content.contains("track changed"));
         }
     }
 

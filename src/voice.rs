@@ -616,6 +616,7 @@ pub mod fake {
     struct State {
         actions: Vec<VoiceAction>,
         position: Option<(PlaybackId, std::time::Duration)>,
+        position_gate: Option<Arc<tokio::sync::Barrier>>,
         /// Source ids `prepare` should refuse, and why.
         unplayable: Vec<String>,
         /// Whether taking the voice channel fails, as a driver failure does.
@@ -635,6 +636,10 @@ pub mod fake {
         #[must_use]
         pub fn new() -> Self {
             Self::default()
+        }
+
+        pub fn delay_position(&self, gate: Arc<tokio::sync::Barrier>) {
+            self.state.lock().unwrap().position_gate = Some(gate);
         }
 
         pub fn set_position(&self, elapsed: std::time::Duration) {
@@ -796,6 +801,11 @@ pub mod fake {
         }
 
         async fn position(&self, playback_id: PlaybackId) -> Option<std::time::Duration> {
+            let gate = self.state.lock().unwrap().position_gate.take();
+            if let Some(gate) = gate {
+                gate.wait().await;
+                gate.wait().await;
+            }
             let state = self.state.lock().unwrap();
             state.ended.as_ref()?;
             state

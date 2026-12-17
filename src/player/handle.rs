@@ -133,9 +133,15 @@ impl GuildPlayerHandle {
         &self,
         from: usize,
         to: usize,
+        channel: u64,
     ) -> Result<PlayerSnapshot, PlayerError> {
-        self.request(|reply| PlayerCommand::Move { from, to, reply })
-            .await?
+        self.request(|reply| PlayerCommand::Move {
+            from,
+            to,
+            channel,
+            reply,
+        })
+        .await?
     }
 
     /// Drops a run of waiting tracks, counting from one.
@@ -517,6 +523,7 @@ pub(super) enum PlayerCommand {
         reply: oneshot::Sender<Result<SkipVerdict, PlayerError>>,
     },
     Move {
+        channel: u64,
         from: usize,
         to: usize,
         reply: oneshot::Sender<Result<PlayerSnapshot, PlayerError>>,
