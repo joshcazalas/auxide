@@ -50,10 +50,19 @@ jobs:
           from: ${{ steps.base.outputs.previous }}
           version: ${{ steps.base.outputs.version }}
 
-  release:
-    name: Build and publish
+  verify:
+    name: Test the release commit
     needs: plan
     if: needs.plan.outputs.tag != ''
+    # A local workflow call runs CI from the same commit as this release.
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  release:
+    name: Build and publish
+    needs: [plan, verify]
+    if: needs.plan.outputs.tag != '' && needs.verify.result == 'success'
     env:
       RELEASE_TAG: ${{ needs.plan.outputs.tag }}
       RELEASE_DIRECTORY: .release/${{ needs.plan.outputs.tag }}
