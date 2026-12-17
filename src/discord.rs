@@ -2271,7 +2271,7 @@ mod tests {
                 gate.wait().await;
             };
             let (reply, ()) = tokio::join!(BotRuntime::now_playing(&session), async {
-                time::timeout(Duration::from_secs(2), change).await.unwrap()
+                time::timeout(Duration::from_secs(2), change).await.unwrap();
             });
             assert!(reply.unwrap().content.contains("track changed"));
         }
