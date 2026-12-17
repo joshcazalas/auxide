@@ -200,6 +200,7 @@ async fn run_after_gateway_ready(
     );
 
     let (input, health) = prepared;
+    let _cancel = health.cancel_on_drop();
     let handle = call.lock().await.play_only_input(input);
     // The spike is the control case for the acceptance gate, so it has to be
     // as loud as the bot proper rather than a different reference point.

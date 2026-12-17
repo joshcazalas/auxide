@@ -182,7 +182,7 @@ pub struct SongbirdGateway {
     /// Held here rather than by the worker so that pausing and setting a level
     /// are things done to a voice channel rather than things the worker has to
     /// keep bookkeeping for.
-    active: Mutex<Option<TrackHandle>>,
+    active: Mutex<Option<(TrackHandle, tokio_util::sync::DropGuard)>>,
 }
 
 impl SongbirdGateway {
@@ -243,7 +243,7 @@ impl SongbirdGateway {
         apply: impl Fn(&TrackHandle) -> songbird::error::TrackResult<()>,
     ) {
         let active = self.active.lock().await;
-        let Some(handle) = active.as_ref() else {
+        let Some((handle, _)) = active.as_ref() else {
             return;
         };
         if let Err(error) = apply(handle) {
@@ -297,6 +297,7 @@ impl VoiceGateway for SongbirdGateway {
         ended: Arc<dyn TrackEnded>,
     ) -> Result<(), VoiceError> {
         let (prepared, health): (Input, StreamHealth) = prepared.take();
+        let cancel = health.cancel_on_drop();
         let call = self.connect(channel_id).await?;
         let handle = call.lock().await.play_only_input(prepared);
         if let Err(error) = handle.set_volume(volume) {
@@ -308,7 +309,7 @@ impl VoiceGateway for SongbirdGateway {
             let _ = handle.stop();
             return Err(VoiceError::Play(full_cause(&error)));
         }
-        *self.active.lock().await = Some(handle);
+        *self.active.lock().await = Some((handle, cancel));
         Ok(())
     }
 
@@ -326,7 +327,9 @@ impl VoiceGateway for SongbirdGateway {
     }
 
     async fn stop(&self) {
-        if let Some(handle) = self.active.lock().await.take() {
+        if let Some((handle, cancel)) = self.active.lock().await.take() {
+            // Unblock the mixer even when it cannot yet process the stop command.
+            drop(cancel);
             let _ = handle.stop();
         }
     }

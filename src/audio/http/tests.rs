@@ -386,6 +386,53 @@ async fn malformed_audio_is_rejected_during_preparation() {
 }
 
 #[tokio::test]
+async fn discarding_prepared_audio_cancels_read_ahead() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/media", listener.local_addr().unwrap());
+    let (started, pending) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut byte = [0; 1];
+        let mut started = Some(started);
+        for index in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).await.unwrap();
+                head.push(byte[0]);
+            }
+            if index == 1 {
+                started.take().unwrap().send(()).unwrap();
+                return socket.read(&mut byte).await.unwrap();
+            }
+            let tone = include_bytes!("../../../tests/fixtures/tone.webm");
+            let mut body = vec![0; 128 * 1024];
+            body[..tone.len()].copy_from_slice(tone);
+            let header = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/262144\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len() - 1,
+                body.len()
+            );
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(&body).await.unwrap();
+        }
+        unreachable!()
+    });
+    let input = pipeline(&url).prepare(&request(&url).track).await.unwrap();
+    time::timeout(Duration::from_secs(3), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(input);
+    assert_eq!(
+        time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn cancelling_preparation_closes_its_pending_network_read() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/media", listener.local_addr().unwrap());
