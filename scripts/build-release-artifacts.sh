@@ -134,7 +134,7 @@ trap 'rm -f "${checksum_file}"' EXIT
 (
   cd "${output_directory}"
   find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\0' \
-    | sort -z \
+    | LC_ALL=C sort -z \
     | xargs -0 sha256sum >"${checksum_file}"
 )
 mv "${checksum_file}" "${output_directory}/SHA256SUMS"
