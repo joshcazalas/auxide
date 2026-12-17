@@ -195,6 +195,10 @@ installed helper and substitute that path in the validation commands below. The 
 flake package uses the default path.
 
 Use `sudo auxide-credential rotate` only after deliberately resetting the token in Discord.
+The helper rejects blank tokens and credentials over 4096 bytes before replacing the current
+file. After a successful rotation, restart the service with `sudo systemctl restart auxide.service`
+to load the new token. The status check validates the local credential without contacting Discord.
+
 Host-encrypted credentials are machine-bound; keep the application recovery process, not a copy of
 the plaintext token, as the disaster-recovery path.
 

@@ -11,8 +11,23 @@ usage: auxide-credential set|rotate|status
 
   set     create the host-encrypted Discord token; refuse if one exists
   rotate  atomically replace an existing token after an explicit prompt
-  status  verify that the encrypted credential can be decrypted on this host
+  status  check host decryption, token presence and size
 EOF
+}
+
+validate_credential() {
+  # Count every byte, including a final newline, against the service's 4 KiB
+  # limit. Reduce decrypted bytes to markers so Bash never stores the token.
+  local shape
+  shape="$(
+    systemd-creds decrypt --name=discord-token "$1" - |
+      LC_ALL=C tr '[:graph:]' x |
+      LC_ALL=C tr -c x .
+  )"
+  if ((${#shape} > 4096)) || [[ "${shape}" != *x* ]]; then
+    echo "Discord token must be nonblank and at most 4096 bytes." >&2
+    exit 1
+  fi
 }
 
 if ((EUID != 0)); then
@@ -33,10 +48,7 @@ status)
     echo "Auxide credential is not provisioned." >&2
     exit 1
   fi
-  systemd-creds decrypt \
-    --name=discord-token \
-    "${credential_file}" \
-    /dev/null
+  validate_credential "${credential_file}"
   stat --format='%U:%G %a %n' "${credential_file}"
   echo "Auxide credential is present and valid for this host."
   ;;
@@ -68,10 +80,7 @@ set | rotate)
       "${temporary}"
   chmod 0600 "${temporary}"
   chown root:root "${temporary}"
-  systemd-creds decrypt \
-    --name=discord-token \
-    "${temporary}" \
-    /dev/null
+  validate_credential "${temporary}"
   mv -T -- "${temporary}" "${credential_file}"
   trap - EXIT
   echo "Auxide credential ${action} completed."
