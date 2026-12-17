@@ -87,6 +87,8 @@ pub struct FakeDiscord {
     pub api_base: String,
     pub application_id: u64,
     pub bot_user_id: u64,
+    bot_public: bool,
+    denied_path: Option<&'static str>,
     recordings: Arc<Mutex<Recordings>>,
     recorded: Arc<Notify>,
     /// Payloads to push down the gateway, once a shard is listening.
@@ -101,6 +103,13 @@ impl FakeDiscord {
     ///
     /// Returns an error if either loopback listener cannot be bound.
     pub async fn start() -> Result<Arc<Self>> {
+        Self::start_with_application(false, None).await
+    }
+
+    pub(crate) async fn start_with_application(
+        bot_public: bool,
+        denied_path: Option<&'static str>,
+    ) -> Result<Arc<Self>> {
         let api = TcpListener::bind("127.0.0.1:0").await?;
         let gateway = TcpListener::bind("127.0.0.1:0").await?;
         let api_address: SocketAddr = api.local_addr()?;
@@ -111,6 +120,8 @@ impl FakeDiscord {
             api_base: format!("http://{api_address}"),
             application_id: 1_000,
             bot_user_id: 1_000,
+            bot_public,
+            denied_path,
             recordings: Arc::new(Mutex::new(Recordings::default())),
             recorded: Arc::new(Notify::new()),
             events,
@@ -313,14 +324,24 @@ impl FakeDiscord {
         let path = parts.next().unwrap_or_default().to_owned();
         let body = serde_json::from_slice(&raw[start..]).unwrap_or(Value::Null);
 
-        let response = self.answer(&method, &path, gateway_url);
+        let (status, response) = if self
+            .denied_path
+            .is_some_and(|suffix| path.ends_with(suffix))
+        {
+            (
+                "403 Forbidden",
+                json!({"message": "Missing Access", "code": 50001}),
+            )
+        } else {
+            ("200 OK", self.answer(&method, &path, gateway_url))
+        };
         self.record(Recorded { method, path, body });
 
         let payload = response.to_string();
         stream
             .write_all(
                 format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
                     payload.len()
                 )
                 .as_bytes(),
@@ -344,9 +365,7 @@ impl FakeDiscord {
                 "name": "Auxide under test",
                 "icon": null,
                 "description": "",
-                // The boundary check refuses a public application, so the
-                // runtime only starts at all when this is false.
-                "bot_public": false,
+                "bot_public": self.bot_public,
                 "bot_require_code_grant": false,
                 "verify_key": "0".repeat(64),
                 "owner": user(2_000, "owner", false),
@@ -354,6 +373,9 @@ impl FakeDiscord {
                 "summary": "",
                 "flags": 0
             });
+        }
+        if method == "PUT" && path.ends_with("/commands") {
+            return json!([]);
         }
         if method == "DELETE" {
             return Value::Null;

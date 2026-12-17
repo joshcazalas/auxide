@@ -139,6 +139,25 @@ async fn start_with_source(
     (fake, cancellation, token)
 }
 
+#[tokio::test]
+async fn normal_startup_identifies_the_application_without_registering_commands() {
+    let (fake, cancellation, _token) = start(FakeVoice::new()).await;
+    // Wait for a handled interaction so startup includes the Ready handler.
+    command_reply(&fake, "queue", vec![]).await;
+    cancellation.cancel();
+    let requests = fake.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.path.ends_with("/oauth2/applications/@me"))
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.path.ends_with("/commands"))
+    );
+}
+
 /// Runs one command and returns how it was acknowledged.
 ///
 /// A fresh runtime per command, because two interactions sharing one keeps the

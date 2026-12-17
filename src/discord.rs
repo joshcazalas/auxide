@@ -1,6 +1,8 @@
 mod access;
 mod commands;
 mod playback;
+#[cfg(test)]
+mod registration_tests;
 mod responses;
 mod sessions;
 
@@ -91,14 +93,30 @@ const MAX_QUEUE_FILE_BYTES: usize = 1024 * 1024;
 ///
 /// # Errors
 ///
-/// Returns an error when the token cannot be loaded, the application is publicly
+/// Returns an error when a guild ID is zero, the token cannot be loaded, the application is publicly
 /// installable while every server is served, or Discord rejects a command
 /// definition.
 pub async fn register_commands(config: &Config, clear_guild: Option<u64>) -> Result<()> {
     let token = config
         .load_discord_token()
         .context("failed to load the Discord token")?;
-    let http = Http::new(token.expose_secret());
+    let http = build_http(token.expose_secret(), None);
+    register_with_http(config, clear_guild, &http).await
+}
+
+async fn register_with_http(config: &Config, clear_guild: Option<u64>, http: &Http) -> Result<()> {
+    // Validate every cleanup target before the first request. Serenity
+    // rejects zero when constructing a GuildId, after the global write.
+    let stale: BTreeSet<u64> = config
+        .discord
+        .guilds
+        .iter()
+        .map(|guild| guild.guild_id)
+        .chain(clear_guild)
+        .collect();
+    if stale.contains(&0) {
+        bail!("guild ID must be greater than zero");
+    }
 
     // Every command route is built from the application id, and `Http::new`
     // leaves it unset. A normal run receives it on the gateway's Ready event,
@@ -114,7 +132,7 @@ pub async fn register_commands(config: &Config, clear_guild: Option<u64>) -> Res
     // Registering globally is what lets a newly installed server work without
     // anyone editing configuration: Discord offers an application's global
     // commands everywhere it is installed, including servers added later.
-    let registered = Command::set_global_commands(&http, command_definitions())
+    let registered = Command::set_global_commands(http, command_definitions())
         .await
         .context("failed to register global commands")?;
     tracing::info!(commands = registered.len(), "registered global commands");
@@ -122,16 +140,9 @@ pub async fn register_commands(config: &Config, clear_guild: Option<u64>) -> Res
     // Earlier versions registered per server. Those survive independently of
     // the global set and would show up beside it as duplicates, so clear the
     // ones we still know to look for.
-    let stale: BTreeSet<u64> = config
-        .discord
-        .guilds
-        .iter()
-        .map(|guild| guild.guild_id)
-        .chain(clear_guild)
-        .collect();
     for guild_id in stale {
         GuildId::new(guild_id)
-            .set_commands(&http, Vec::new())
+            .set_commands(http, Vec::new())
             .await
             .with_context(|| format!("failed to clear guild commands in {guild_id}"))?;
         tracing::info!(guild_id, "cleared guild-scoped commands");
