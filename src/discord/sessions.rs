@@ -6,7 +6,8 @@ use serenity::http::Http;
 use tokio::{task::JoinHandle, time};
 use tokio_util::sync::CancellationToken;
 
-use super::{BotRuntime, GuildPlayerHandle, playback_worker, spawn_guild_player};
+use super::{BotRuntime, playback::playback_worker};
+use crate::player::{GuildPlayerHandle, spawn_guild_player};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 
