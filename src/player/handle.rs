@@ -106,6 +106,15 @@ impl GuildPlayerHandle {
         .await?
     }
 
+    pub(crate) async fn move_track(
+        &self,
+        from: usize,
+        to: usize,
+    ) -> Result<PlayerSnapshot, PlayerError> {
+        self.request(|reply| PlayerCommand::Move { from, to, reply })
+            .await?
+    }
+
     /// Drops a run of waiting tracks, counting from one.
     ///
     /// # Errors
@@ -481,6 +490,11 @@ pub(super) enum PlayerCommand {
         user_id: u64,
         needed: usize,
         reply: oneshot::Sender<Result<SkipVerdict, PlayerError>>,
+    },
+    Move {
+        from: usize,
+        to: usize,
+        reply: oneshot::Sender<Result<PlayerSnapshot, PlayerError>>,
     },
     RemoveRange {
         from: usize,

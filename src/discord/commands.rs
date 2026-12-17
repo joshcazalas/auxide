@@ -47,7 +47,7 @@ const HELP_GROUPS: [(&str, &[&str]); 4] = [
     (
         "The queue",
         &[
-            "queue", "clear", "remove", "shuffle", "repeat", "history", "export", "import",
+            "queue", "clear", "remove", "move", "shuffle", "repeat", "history", "export", "import",
         ],
     ),
     ("The voice channel", &["join", "leave", "stop"]),
@@ -133,6 +133,26 @@ fn playing_commands() -> Vec<CreateCommand> {
                 .min_int_value(1),
             ),
         CreateCommand::new("clear").description("Drop everything waiting, and keep playing"),
+        CreateCommand::new("move")
+            .description("Move a waiting track to another position in /queue")
+            .add_option(
+                CreateCommandOption::new(
+                    CommandOptionType::Integer,
+                    "from",
+                    "Current waiting position",
+                )
+                .required(true)
+                .min_int_value(1),
+            )
+            .add_option(
+                CreateCommandOption::new(
+                    CommandOptionType::Integer,
+                    "to",
+                    "Final waiting position",
+                )
+                .required(true)
+                .min_int_value(1),
+            ),
         CreateCommand::new("remove")
             .description("Take one waiting track out of the queue")
             .add_option(

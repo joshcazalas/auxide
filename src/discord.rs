@@ -773,6 +773,7 @@ impl BotRuntime {
             "export" => self.export(authorization).await,
             "import" => self.import(ctx, command, authorization).await,
             "remove" => self.remove(ctx, command, authorization).await,
+            "move" => self.move_track(ctx, command, authorization).await,
             "skip" => self.skip(ctx, command, authorization).await,
             "join" => self.join(authorization).await,
             "leave" => self.leave(ctx, authorization).await,
@@ -1213,6 +1214,32 @@ impl BotRuntime {
             "{} cleared {} waiting track(s). What is playing carries on.",
             mention(authorization.user_id),
             outcome.removed
+        )))
+    }
+
+    async fn move_track(
+        &self,
+        ctx: &Context,
+        command: &CommandInteraction,
+        authorization: Authorization,
+    ) -> Result<InteractionReply> {
+        self.require_same_voice(ctx, &authorization).await?;
+        let position = |name| {
+            integer_option(command, name)
+                .and_then(|value| usize::try_from(value).ok())
+                .context("both waiting positions are required")
+        };
+        let (from, to) = (position("from")?, position("to")?);
+        let snapshot = authorization.session.player.move_track(from, to).await?;
+        let title = single_line(&snapshot.pending[to - 1].track.title, 150);
+        let note = if snapshot.shuffle {
+            " Shuffle is on, so playback order is random."
+        } else {
+            ""
+        };
+        Ok(InteractionReply::message(format!(
+            "{} moved **{title}** from #{from} to #{to}.{note}",
+            mention(authorization.user_id)
         )))
     }
 
