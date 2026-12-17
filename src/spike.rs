@@ -158,6 +158,17 @@ async fn finish_client(client_task: ClientTask, result: Result<()>) -> Result<()
     result
 }
 
+async fn join_or_shutdown<T>(
+    join: impl Future<Output = T>,
+    shutdown: impl Future<Output = &'static str>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        signal = shutdown => bail!("received {signal} while joining voice"),
+        result = join => Ok(result),
+    }
+}
+
 async fn run_after_gateway_ready(
     config: &Config,
     guild_id: GuildId,
@@ -167,7 +178,14 @@ async fn run_after_gateway_ready(
     ready: oneshot::Receiver<()>,
     client_task: &mut ClientTask,
 ) -> Result<()> {
+    // Keep the same listeners registered from gateway startup through playback.
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     tokio::select! {
+        biased;
+        signal = &mut shutdown => {
+            bail!("received {signal} before Discord gateway became ready");
+        }
         ready = ready => ready.context("Discord gateway stopped before becoming ready")?,
         client = &mut *client_task => {
             return match client {
@@ -179,9 +197,6 @@ async fn run_after_gateway_ready(
         () = time::sleep(GATEWAY_READY_TIMEOUT) => {
             bail!("Discord gateway did not become ready within {GATEWAY_READY_TIMEOUT:?}");
         }
-        signal = shutdown_signal() => {
-            bail!("received {signal} before Discord gateway became ready");
-        }
     }
 
     tracing::info!(
@@ -189,9 +204,8 @@ async fn run_after_gateway_ready(
         channel_id = channel_id.get(),
         "joining voice"
     );
-    let call = voice
-        .join(guild_id, channel_id)
-        .await
+    let call = join_or_shutdown(voice.join(guild_id, channel_id), &mut shutdown)
+        .await?
         .context("failed to join the Discord voice channel")?;
     tracing::info!(
         guild_id = guild_id.get(),
@@ -238,7 +252,7 @@ async fn run_after_gateway_ready(
         () = time::sleep(playback_timeout) => {
             Err(anyhow!("voice playback exceeded its {playback_timeout:?} safety timeout"))
         }
-        signal = shutdown_signal() => {
+        signal = &mut shutdown => {
             tracing::info!(signal, "shutdown requested during voice playback");
             Ok(())
         }
@@ -286,6 +300,24 @@ async fn prepare_input(config: &Config, source: VoiceSpikeSource) -> Result<(Inp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_interrupts_a_pending_voice_handshake() {
+        let (started, joining) = oneshot::channel();
+        let join = async {
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+        };
+        let shutdown = async {
+            joining.await.unwrap();
+            "SIGTERM"
+        };
+        let error = time::timeout(Duration::from_secs(1), join_or_shutdown(join, shutdown))
+            .await
+            .expect("a pending join must not delay shutdown")
+            .unwrap_err();
+        assert!(error.to_string().contains("SIGTERM"));
+    }
 
     #[tokio::test]
     async fn cleanup_preserves_the_error_after_either_client_exit() {
