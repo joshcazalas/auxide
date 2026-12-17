@@ -12,9 +12,9 @@ use tokio::{
 };
 
 use super::{
-    BulkEnqueue, ClearOutcome, Departure, GuildPlayer, Hold, Placement, PlaybackId, PlayerError,
-    PlayerSnapshot, PlayerTransition, QueueItem, Release, RemoveOutcome, RemovedTracks, RepeatMode,
-    ShuffleChange, SkipOutcome, SkipVerdict,
+    BulkEnqueue, ClearOutcome, Departure, Duplicates, GuildPlayer, Hold, Placement, PlaybackId,
+    PlayerError, PlayerSnapshot, PlayerTransition, QueueItem, Release, RemoveOutcome,
+    RemovedTracks, RepeatMode, ShuffleChange, SkipOutcome, SkipVerdict,
 };
 
 #[derive(Clone, Debug)]
@@ -41,19 +41,21 @@ impl GuildPlayerHandle {
         item: QueueItem,
         voice_channel_id: u64,
     ) -> Result<PlayerTransition, PlayerError> {
-        self.enqueue_at(item, voice_channel_id, Placement::Back)
+        self.enqueue_checked(item, voice_channel_id, Placement::Back, Duplicates::Allow)
             .await
     }
 
-    pub(crate) async fn enqueue_at(
+    pub(crate) async fn enqueue_checked(
         &self,
         item: QueueItem,
         voice_channel_id: u64,
         placement: Placement,
+        duplicates: Duplicates,
     ) -> Result<PlayerTransition, PlayerError> {
         self.request(|reply| PlayerCommand::Enqueue {
             item: Box::new(item),
             placement,
+            duplicates,
             voice_channel_id,
             reply,
         })
@@ -76,8 +78,18 @@ impl GuildPlayerHandle {
         items: Vec<QueueItem>,
         voice_channel_id: u64,
     ) -> Result<BulkEnqueue, PlayerError> {
+        self.enqueue_batch(items, voice_channel_id, false).await
+    }
+
+    pub(crate) async fn enqueue_batch(
+        &self,
+        items: Vec<QueueItem>,
+        voice_channel_id: u64,
+        skip_duplicates: bool,
+    ) -> Result<BulkEnqueue, PlayerError> {
         self.request(|reply| PlayerCommand::EnqueueAll {
             items,
+            skip_duplicates,
             voice_channel_id,
             reply,
         })
@@ -494,6 +506,7 @@ pub fn spawn_guild_player(
 #[derive(Debug)]
 pub(super) enum PlayerCommand {
     Enqueue {
+        duplicates: Duplicates,
         placement: Placement,
         item: Box<QueueItem>,
         voice_channel_id: u64,
@@ -537,6 +550,7 @@ pub(super) enum PlayerCommand {
         reply: oneshot::Sender<Result<RemoveOutcome, PlayerError>>,
     },
     EnqueueAll {
+        skip_duplicates: bool,
         items: Vec<QueueItem>,
         voice_channel_id: u64,
         reply: oneshot::Sender<Result<BulkEnqueue, PlayerError>>,

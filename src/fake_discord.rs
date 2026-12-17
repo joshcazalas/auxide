@@ -419,6 +419,14 @@ impl FakeDiscord {
         })
     }
 
+    pub fn button(&self, id: &str) -> Value {
+        let mut event = self.command("play", vec![]);
+        event["type"] = json!(3);
+        event["data"] = json!({"custom_id": id, "component_type": 2});
+        event["message"] = self.answer("POST", "/message", "");
+        event
+    }
+
     /// An interaction as Discord would deliver it.
     pub fn command(&self, name: &str, options: Vec<Value>) -> Value {
         json!({

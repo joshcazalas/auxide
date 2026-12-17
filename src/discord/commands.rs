@@ -113,6 +113,14 @@ pub(super) fn help_text() -> String {
     text
 }
 
+fn skip_duplicates() -> CreateCommandOption {
+    CreateCommandOption::new(
+        CommandOptionType::Boolean,
+        "skip-duplicates",
+        "Skip repeated videos when adding a playlist or queue file",
+    )
+}
+
 fn query_option() -> CreateCommandOption {
     CreateCommandOption::new(
         CommandOptionType::String,
@@ -130,7 +138,8 @@ fn playing_commands() -> Vec<CreateCommand> {
     vec![
         CreateCommand::new("play")
             .description("Queue a YouTube URL or search")
-            .add_option(query_option()),
+            .add_option(query_option())
+            .add_option(skip_duplicates()),
         CreateCommand::new("play-next")
             .description("Queue one video or search result directly after this track")
             .add_option(query_option()),
@@ -229,7 +238,8 @@ fn queue_commands() -> Vec<CreateCommand> {
                     "A file /export made",
                 )
                 .required(true),
-            ),
+            )
+            .add_option(skip_duplicates()),
         CreateCommand::new("join")
             .description("Come into your voice channel, and pick up any queue"),
         CreateCommand::new("leave").description("Leave the voice channel, and keep the queue"),

@@ -368,3 +368,92 @@ async fn leaving_during_a_lookup_does_not_start_playback_in_the_old_room() {
     assert_eq!(voice.actions(), Vec::<VoiceAction>::new());
     cancel.cancel();
 }
+
+#[tokio::test]
+async fn retrying_a_spent_picker_keeps_its_new_duplicate_prompt_intact() {
+    let (fake, cancel, _token) = start(FakeVoice::new()).await;
+    command_reply(
+        &fake,
+        "play",
+        vec![string_option("query", "https://youtu.be/aaa")],
+    )
+    .await;
+    let picker = command_reply(&fake, "play", vec![string_option("query", "song")]).await;
+    let old = picker["components"][0]["components"][0]["custom_id"]
+        .as_str()
+        .unwrap();
+    let click = async |id: &str| {
+        let start = fake.requests().len();
+        let mut event = fake.button(id);
+        event["id"] = format!("{}", 900 + start).into();
+        event["token"] = format!("click-{start}").into();
+        fake.dispatch("INTERACTION_CREATE", event);
+        fake.settle(start + 1).await.unwrap();
+        fake.requests_since(start).remove(0)
+    };
+    let prompt = click(old).await;
+    assert_eq!(prompt.callback_type(), Some(7));
+    let cancel_id = prompt.body["data"]["components"][0]["components"][1]["custom_id"]
+        .as_str()
+        .unwrap();
+    let retry = click(old).await;
+    assert_eq!(retry.callback_type(), Some(4));
+    assert!(retry.is_ephemeral());
+    let cancelled = click(cancel_id).await;
+    assert_eq!(cancelled.callback_type(), Some(7));
+    assert!(
+        cancelled.body["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Cancelled")
+    );
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn duplicate_requests_get_a_private_single_use_confirmation() {
+    let (fake, cancel, _token) = start(FakeVoice::new()).await;
+    let query = || vec![string_option("query", "https://youtu.be/aaa")];
+    command_reply(&fake, "play", query()).await;
+    let start = fake.requests().len();
+    fake.dispatch("INTERACTION_CREATE", fake.command("play-next", query()));
+    fake.settle(start + 3).await.unwrap();
+    let responses = fake.requests_since(start);
+    assert!(responses.iter().any(|request| request.method == "DELETE"));
+    let prompt = &responses
+        .iter()
+        .find(|request| request.is_ephemeral())
+        .unwrap()
+        .body;
+    assert!(
+        prompt["content"]
+            .as_str()
+            .unwrap()
+            .contains("current track")
+    );
+    let buttons = &prompt["components"][0]["components"];
+    assert_eq!(buttons[1]["label"], "Cancel");
+    let id = buttons[0]["custom_id"].as_str().unwrap();
+    let start = fake.requests().len();
+    fake.dispatch("INTERACTION_CREATE", fake.button(id));
+    fake.settle(start + 2).await.unwrap();
+    let feedback = fake.requests_since(start);
+    assert_eq!(feedback[0].callback_type(), Some(7));
+    assert_eq!(feedback[1].body["embeds"][0]["title"], "A Resolved Track");
+    let start = fake.requests().len();
+    let mut repeat = fake.button(id);
+    repeat["id"] = "912".into();
+    repeat["token"] = "repeat".into();
+    fake.dispatch("INTERACTION_CREATE", repeat);
+    fake.settle(start + 1).await.unwrap();
+    assert!(
+        fake.requests_since(start)[0].body["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("already used")
+    );
+    let queue = command_reply(&fake, "queue", vec![]).await;
+    let text = queue["embeds"][0]["description"].as_str().unwrap();
+    assert_eq!(text.matches("A Resolved Track").count(), 2);
+    cancel.cancel();
+}

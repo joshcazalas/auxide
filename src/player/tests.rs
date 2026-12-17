@@ -1400,16 +1400,23 @@ async fn next_choices_cannot_restart_a_session_after_leave_or_stop() {
     let active = Placement::Next(playing(&player), Some(10));
     player.park().await.unwrap();
     assert_eq!(
-        player.enqueue_at(item(2), 10, active).await,
+        player
+            .enqueue_checked(item(2), 10, active, Duplicates::Warn)
+            .await,
         Err(PlayerError::TrackChanged)
     );
     let parked = Placement::Next(playing(&player), None);
-    let resumed = player.enqueue_at(item(3), 10, parked).await.unwrap();
+    let resumed = player
+        .enqueue_checked(item(3), 10, parked, Duplicates::Warn)
+        .await
+        .unwrap();
     assert_eq!(resumed.snapshot.current, Some(item(1)));
     assert_eq!(resumed.snapshot.pending, [item(3)]);
     player.stop().await.unwrap();
     assert_eq!(
-        player.enqueue_at(item(4), 10, empty).await,
+        player
+            .enqueue_checked(item(4), 10, empty, Duplicates::Warn)
+            .await,
         Err(PlayerError::TrackChanged)
     );
     assert!(player.snapshot().await.unwrap().is_empty());
@@ -1419,10 +1426,11 @@ async fn next_choices_cannot_restart_a_session_after_leave_or_stop() {
 async fn next_requests_are_atomic_and_bound_to_the_original_playback() {
     let (player, _effects, _task) = spawn_guild_player(1, 4, 16, 1, Duration::from_secs(60), 50);
     player
-        .enqueue_at(
+        .enqueue_checked(
             item(1),
             10,
             Placement::Next(player.snapshot().await.unwrap().playback_id, None),
+            Duplicates::Warn,
         )
         .await
         .unwrap();
@@ -1430,32 +1438,120 @@ async fn next_requests_are_atomic_and_bound_to_the_original_playback() {
     player.enqueue(item(2), 10).await.unwrap();
     player.hold(Hold::Requested).await.unwrap();
     for id in [3, 4] {
-        player.enqueue_at(item(id), 10, next).await.unwrap();
+        player
+            .enqueue_checked(item(id), 10, next, Duplicates::Warn)
+            .await
+            .unwrap();
     }
     let snapshot = player.snapshot().await.unwrap();
     assert_eq!(snapshot.pending, [item(4), item(3), item(2)]);
     assert!(snapshot.paused());
     assert!(matches!(
-        player.enqueue_at(item(5), 10, next).await,
+        player
+            .enqueue_checked(item(5), 10, next, Duplicates::Warn)
+            .await,
         Err(PlayerError::QueueFull { .. })
     ));
     player.skip().await.unwrap();
     assert_eq!(player.snapshot().await.unwrap().current, Some(item(4)));
     assert_eq!(
-        player.enqueue_at(item(6), 10, next).await,
+        player
+            .enqueue_checked(item(6), 10, next, Duplicates::Warn)
+            .await,
         Err(PlayerError::TrackChanged)
     );
     let next = Placement::Next(playing(&player), Some(10));
     player.shuffle(ShuffleChange::Enable).await.unwrap();
     assert_eq!(
-        player.enqueue_at(item(7), 10, next).await,
+        player
+            .enqueue_checked(item(7), 10, next, Duplicates::Warn)
+            .await,
         Err(PlayerError::OrderConflict)
     );
     player.shuffle(ShuffleChange::Disable).await.unwrap();
     player.set_repeat(RepeatMode::Single).await.unwrap();
     assert_eq!(
-        player.enqueue_at(item(8), 10, next).await,
+        player
+            .enqueue_checked(item(8), 10, next, Duplicates::Warn)
+            .await,
         Err(PlayerError::OrderConflict)
     );
     assert_eq!(player.snapshot().await.unwrap().pending, [item(3), item(2)]);
+}
+
+#[tokio::test]
+async fn duplicate_checks_are_atomic_and_confirmations_expire_on_replacement() {
+    let (player, _effects, _task) = spawn_guild_player(1, 5, 16, 1, Duration::from_secs(60), 50);
+    let submit = || player.enqueue_checked(item(1), 10, Placement::Back, Duplicates::Warn);
+    let (first, second) = tokio::join!(submit(), submit());
+    let rejected = match (first, second) {
+        (Ok(_), Err(error)) | (Err(error), Ok(_)) => error,
+        other => panic!("unexpected results {other:?}"),
+    };
+    let PlayerError::Duplicate {
+        position: 0,
+        requester: 42,
+        playback,
+        channel,
+    } = rejected
+    else {
+        panic!("wrong duplicate")
+    };
+    let confirmed = Duplicates::Confirm(playback, channel);
+    player
+        .enqueue_checked(item(1), 10, Placement::Back, confirmed)
+        .await
+        .unwrap();
+    player.skip().await.unwrap();
+    assert_eq!(
+        player
+            .enqueue_checked(item(1), 10, Placement::Back, confirmed)
+            .await,
+        Err(PlayerError::TrackChanged)
+    );
+    let mut other = item(2);
+    other.track.title.clone_from(&item(1).track.title);
+    player
+        .enqueue_checked(other, 10, Placement::Back, Duplicates::Warn)
+        .await
+        .unwrap();
+    assert!(matches!(
+        player
+            .enqueue_checked(item(2), 10, Placement::Back, Duplicates::Warn)
+            .await,
+        Err(PlayerError::Duplicate { position: 1, .. })
+    ));
+}
+
+#[tokio::test]
+async fn batch_duplicates_are_optional_and_filtered_before_truncation() {
+    let (player, _effects, _task) = spawn_guild_player(1, 5, 16, 1, Duration::from_secs(60), 50);
+    let kept = player
+        .enqueue_all(vec![item(1), item(1)], 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        (kept.accepted, kept.duplicates, kept.skipped_duplicates),
+        (2, 1, 0)
+    );
+    let skipped = player
+        .enqueue_batch(
+            vec![item(1), item(2), item(2), item(3), item(4), item(5)],
+            10,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            skipped.accepted,
+            skipped.skipped_duplicates,
+            skipped.refused
+        ),
+        (3, 2, 1)
+    );
+    assert_eq!(
+        skipped.transition.snapshot.pending,
+        [item(1), item(2), item(3), item(4)]
+    );
 }

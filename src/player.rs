@@ -19,6 +19,13 @@ use uuid::Uuid;
 use crate::{config::MAX_VOLUME_PERCENT, source::TrackMetadata};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Duplicates {
+    Allow,
+    Warn,
+    Confirm(PlaybackId, Option<u64>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Placement {
     Back,
     /// Capture the attempt even in an empty queue, and its connected or parked state.
@@ -249,6 +256,9 @@ pub struct RemovedTracks {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BulkEnqueue {
     pub accepted: usize,
+    /// Matching videos encountered, including repeated entries in the batch.
+    pub duplicates: usize,
+    pub skipped_duplicates: usize,
     /// Total playing time of just the accepted prefix of this batch.
     pub duration: Duration,
     /// Items the queue had no room for.
@@ -369,9 +379,10 @@ impl GuildPlayer {
                 item,
                 voice_channel_id,
                 placement,
+                duplicates,
                 reply,
             } => {
-                let result = self.enqueue(*item, voice_channel_id, placement);
+                let result = self.enqueue(*item, voice_channel_id, placement, duplicates);
                 if let Ok(transition) = &result {
                     self.emit(transition.clone()).await;
                 }
@@ -389,10 +400,11 @@ impl GuildPlayer {
             }
             PlayerCommand::EnqueueAll {
                 items,
+                skip_duplicates,
                 voice_channel_id,
                 reply,
             } => {
-                let result = self.enqueue_all(items, voice_channel_id);
+                let result = self.enqueue_all(items, voice_channel_id, skip_duplicates);
                 if let Ok(bulk) = &result {
                     self.emit(bulk.transition.clone()).await;
                 }
@@ -576,6 +588,7 @@ impl GuildPlayer {
         item: QueueItem,
         voice_channel_id: u64,
         placement: Placement,
+        duplicates: Duplicates,
     ) -> Result<PlayerTransition, PlayerError> {
         if self.len() >= self.max_tracks {
             return Err(PlayerError::QueueFull {
@@ -590,6 +603,32 @@ impl GuildPlayer {
             if self.current.is_some() && (self.shuffle || self.repeat == RepeatMode::Single) {
                 return Err(PlayerError::OrderConflict);
             }
+        }
+        match duplicates {
+            Duplicates::Warn => {
+                if let Some((index, other)) = self
+                    .current
+                    .iter()
+                    .chain(&self.pending)
+                    .enumerate()
+                    .find(|(_, queued)| queued.track.source_id == item.track.source_id)
+                {
+                    return Err(PlayerError::Duplicate {
+                        position: index,
+                        requester: other.requested_by,
+                        playback: self.playback_id,
+                        channel: self.voice_channel_id,
+                    });
+                }
+            }
+            Duplicates::Confirm(id, channel)
+                if self.current.is_none()
+                    || id != self.playback_id
+                    || channel != self.voice_channel_id =>
+            {
+                return Err(PlayerError::TrackChanged);
+            }
+            _ => {}
         }
         self.text_channel_id = Some(item.response_channel_id);
         if self.current.is_none() {
@@ -617,6 +656,7 @@ impl GuildPlayer {
         &mut self,
         items: Vec<QueueItem>,
         voice_channel_id: u64,
+        skip_duplicates: bool,
     ) -> Result<BulkEnqueue, PlayerError> {
         let offered = items.len();
         let room = self.max_tracks.saturating_sub(self.len());
@@ -627,7 +667,20 @@ impl GuildPlayer {
         }
         self.check_voice_channel(voice_channel_id)?;
 
+        let mut seen: BTreeSet<_> = self
+            .current
+            .iter()
+            .chain(&self.pending)
+            .map(|item| item.track.source_id.clone())
+            .collect();
+        let mut duplicates = 0;
         let mut items = items;
+        items.retain(|item| {
+            let duplicate = !seen.insert(item.track.source_id.clone());
+            duplicates += usize::from(duplicate);
+            !duplicate || !skip_duplicates
+        });
+        let skipped_duplicates = offered - items.len();
         items.truncate(room);
         let accepted = items.len();
         let duration = items.iter().fold(Duration::ZERO, |total, item| {
@@ -636,7 +689,7 @@ impl GuildPlayer {
         let mut items = items.into_iter();
         let directive = if let Some(first) = items.next() {
             let directive = self
-                .enqueue(first, voice_channel_id, Placement::Back)?
+                .enqueue(first, voice_channel_id, Placement::Back, Duplicates::Allow)?
                 .directive;
             if let Some(last) = items.as_slice().last() {
                 self.text_channel_id = Some(last.response_channel_id);
@@ -649,7 +702,9 @@ impl GuildPlayer {
         Ok(BulkEnqueue {
             accepted,
             duration,
-            refused: offered - accepted,
+            duplicates,
+            skipped_duplicates,
+            refused: offered - accepted - skipped_duplicates,
             transition: self.transition(directive),
         })
     }
@@ -1141,7 +1196,14 @@ pub enum PlayerError {
     NoSuchPosition { position: usize, waiting: usize },
     #[error("the track is already at that position")]
     SamePosition,
-    #[error("the track changed while choosing what to play next. Please try again")]
+    #[error("this track is already in the queue")]
+    Duplicate {
+        position: usize,
+        requester: u64,
+        playback: PlaybackId,
+        channel: Option<u64>,
+    },
+    #[error("the track changed while you were choosing. Please try again")]
     TrackChanged,
     #[error("turn off shuffle and repeat-single before using /play-next")]
     OrderConflict,
