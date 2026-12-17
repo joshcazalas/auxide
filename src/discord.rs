@@ -1016,39 +1016,9 @@ impl BotRuntime {
         let page = integer_option(command, "page")
             .and_then(|page| usize::try_from(page).ok())
             .unwrap_or(1);
-        let pages = history.len().div_ceil(QUEUE_PAGE_SIZE).max(1);
-        let page = page.clamp(1, pages);
-        let mut description = String::new();
-        for (offset, item) in history
-            .iter()
-            .skip((page - 1) * QUEUE_PAGE_SIZE)
-            .take(QUEUE_PAGE_SIZE)
-            .enumerate()
-        {
-            let _ = writeln!(
-                description,
-                "{}. {} ({}) — {}",
-                (page - 1) * QUEUE_PAGE_SIZE + offset + 1,
-                single_line(&item.track.title, 100),
-                format_duration(item.track.duration),
-                mention(item.requested_by)
-            );
-        }
-        let mut embed = CreateEmbed::new()
-            .author(CreateEmbedAuthor::new("Already played"))
-            .description(bounded_message(description))
-            .colour(EMBED_COLOUR)
-            .footer(CreateEmbedFooter::new(if pages > 1 {
-                format!("Page {page} of {pages} · /history replay:N to queue one again")
-            } else {
-                "/history replay:N to queue one again".to_owned()
-            }));
-        if pages == 1 {
-            embed = embed.footer(CreateEmbedFooter::new(
-                "/history replay:N to queue one again",
-            ));
-        }
-        Ok(InteractionReply::from(Announcement::card(embed)))
+        Ok(InteractionReply::from(Announcement::card(history_embed(
+            &history, page,
+        ))))
     }
 
     /// Writes the queue to a file that `/import` can bring back.
@@ -2076,6 +2046,36 @@ fn format_queue(snapshot: &PlayerSnapshot, page: usize) -> Option<QueuePage> {
     })
 }
 
+fn history_embed(history: &[QueueItem], page: usize) -> CreateEmbed {
+    let pages = history.len().div_ceil(QUEUE_PAGE_SIZE).max(1);
+    let page = page.clamp(1, pages);
+    let mut description = String::new();
+    for (offset, item) in history
+        .iter()
+        .skip((page - 1) * QUEUE_PAGE_SIZE)
+        .take(QUEUE_PAGE_SIZE)
+        .enumerate()
+    {
+        let _ = writeln!(
+            description,
+            "{}. {} ({}) — {}",
+            (page - 1) * QUEUE_PAGE_SIZE + offset + 1,
+            single_line(&item.track.title, 100),
+            format_duration(item.track.duration),
+            mention(item.requested_by)
+        );
+    }
+    CreateEmbed::new()
+        .author(CreateEmbedAuthor::new("Already played"))
+        .description(bounded_embed(description))
+        .colour(EMBED_COLOUR)
+        .footer(CreateEmbedFooter::new(if pages > 1 {
+            format!("Page {page} of {pages} · /history replay:N to queue one again")
+        } else {
+            "/history replay:N to queue one again".to_owned()
+        }))
+}
+
 fn format_duration(duration: Duration) -> String {
     let seconds = duration.as_secs();
     let hours = seconds / 3_600;
@@ -2211,6 +2211,22 @@ mod tests {
                 .to_string()
                 .contains("file limit")
         );
+    }
+
+    #[test]
+    fn full_history_pages_keep_every_replay_position_with_long_titles() {
+        let item = QueueItem::new(track(&"x".repeat(500)), u64::MAX, 2);
+        let history = vec![item; 21];
+        for (page, positions) in [(1, 1..=20), (2, 21..=21)] {
+            let embed = serde_json::to_value(history_embed(&history, page)).unwrap();
+            let description = embed["description"].as_str().unwrap();
+            assert!(description.chars().count() <= EMBED_DESCRIPTION_CHARS);
+            assert_eq!(description.lines().count(), positions.clone().count());
+            for (line, position) in description.lines().zip(positions) {
+                assert!(line.starts_with(&format!("{position}. ")));
+                assert!(line.ends_with(&mention(u64::MAX)));
+            }
+        }
     }
 
     #[test]
