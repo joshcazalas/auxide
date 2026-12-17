@@ -344,7 +344,7 @@ impl FakeDiscord {
                             sink.send(self.ready_payload().to_string().into()).await?;
                             sink.send(json!({"op": 0, "t": "GUILD_CREATE", "s": 2, "d": self.guild()})
                                 .to_string().into()).await?;
-                            self.ready.notify_waiters();
+                            self.ready.notify_one();
                         }
                         Some(1) => sink.send(json!({"op": 11}).to_string().into()).await?,
                         _ => {}
@@ -414,6 +414,7 @@ impl FakeDiscord {
             "channels": [],
             "threads": [],
             "presences": [],
+            "stage_instances": [],
             "guild_scheduled_events": []
         })
     }
@@ -481,4 +482,18 @@ pub fn by_path(requests: &[Recorded]) -> HashMap<String, Vec<Recorded>> {
             .push(request.clone());
     }
     grouped
+}
+
+#[tokio::test]
+async fn serenity_loads_the_requester_in_the_guild_voice_channel() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let event: serenity::all::GuildCreateEvent = serde_json::from_value(fake.guild()).unwrap();
+    let requester = serenity::all::UserId::new(REQUESTER_ID);
+    assert_eq!(
+        event.guild.voice_states[&requester]
+            .channel_id
+            .unwrap()
+            .get(),
+        VOICE_CHANNEL_ID
+    );
 }
