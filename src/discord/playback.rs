@@ -13,6 +13,15 @@ use crate::{
     voice::{TrackEnded, VoiceError, VoiceGateway},
 };
 
+impl Announcer {
+    fn expiry_notice(&self) -> Announcement {
+        Announcement::text(format!(
+            "The queue I kept when I left has expired after {}.",
+            self.idle_hold()
+        ))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn playback_worker(
     guild_id: u64,
@@ -23,8 +32,9 @@ pub(super) async fn playback_worker(
     observability: ObservabilityState,
     cancellation: CancellationToken,
 ) {
-    let (feedback, reports) = watch::channel(None::<WorkerFailure>);
+    let (feedback, reports) = watch::channel(None::<(WorkerFailure, bool)>);
     let playback = async {
+        let mut connected = false;
         let mut deferred: Option<PlayerTransition> = None;
 
         loop {
@@ -51,36 +61,35 @@ pub(super) async fn playback_worker(
                 PlaybackDirective::Join(channel_id) => {
                     if let Err(error) = voice.join(channel_id).await {
                         tracing::warn!(%error, guild_id, channel_id, "failed to take a voice channel");
-                        feedback.send_replace(Some(WorkerFailure::Channel {
+                        let failure = WorkerFailure::Channel {
                             channel_id,
                             origin: transition.snapshot.text_channel_id,
                             error: error.to_string(),
-                        }));
+                        };
+                        connected = false;
+                        feedback.send_replace(Some((failure, connected)));
+                    } else {
+                        connected = true;
                     }
                 }
                 PlaybackDirective::Pause => voice.pause().await,
                 PlaybackDirective::Resume => voice.resume().await,
                 PlaybackDirective::SetVolume => voice.set_volume(volume).await,
                 PlaybackDirective::StopAndDisconnect | PlaybackDirective::Disconnect => {
+                    connected = false;
                     voice.leave().await;
                 }
                 PlaybackDirective::IdleExpired => {
-                    // Nothing is done to a voice channel because a parked session
-                    // holds none — this only closes out the promise `/leave` made
-                    // to keep the queue, so that a queue quietly disappearing is
-                    // not the first anybody hears of it.
                     announcer
                         .announce(
                             guild_id,
                             transition.snapshot.text_channel_id,
-                            Announcement::text(format!(
-                                "The queue I kept when I left has expired after {}.",
-                                announcer.idle_hold()
-                            )),
+                            announcer.expiry_notice(),
                         )
                         .await;
                 }
                 PlaybackDirective::IdleDisconnect(hold) => {
+                    connected = false;
                     voice.leave().await;
                     announcer
                         .announce(
@@ -92,10 +101,7 @@ pub(super) async fn playback_worker(
                 }
                 PlaybackDirective::Play(item) | PlaybackDirective::Replace(item) => {
                     voice.stop().await;
-                    if transition.snapshot.voice_channel_id.is_none() {
-                        tracing::warn!(guild_id, queue_id = %item.queue_id, "play directive had no voice channel");
-                        continue;
-                    }
+                    // start_track checks the live target after preparation.
                     match start_track(
                         guild_id,
                         &player,
@@ -111,9 +117,10 @@ pub(super) async fn playback_worker(
                     )
                     .await
                     {
-                        StartTrackOutcome::Started | StartTrackOutcome::Stale => {}
+                        StartTrackOutcome::Started => connected = true,
+                        StartTrackOutcome::Stale => {}
                         StartTrackOutcome::Failed(failure) => {
-                            feedback.send_replace(Some(failure));
+                            feedback.send_replace(Some((failure, connected)));
                         }
                         StartTrackOutcome::Superseded(next) => deferred = Some(*next),
                         StartTrackOutcome::Shutdown => break,
@@ -136,23 +143,27 @@ async fn report_failures(
     guild_id: u64,
     player: &GuildPlayerHandle,
     announcer: &Announcer,
-    mut reports: watch::Receiver<Option<WorkerFailure>>,
+    mut reports: watch::Receiver<Option<(WorkerFailure, bool)>>,
 ) {
     while reports.changed().await.is_ok() {
-        let latest = reports.borrow_and_update().clone();
-        match latest {
-            Some(WorkerFailure::Channel {
+        let Some((failure, connected)) = reports.borrow_and_update().clone() else {
+            continue;
+        };
+        match failure {
+            WorkerFailure::Channel {
                 channel_id,
                 origin,
                 error,
-            }) => {
+            } => {
                 give_up_the_channel(guild_id, player, announcer, channel_id, origin, &error).await;
             }
-            Some(WorkerFailure::Track(item, playback_id, error)) => {
+            WorkerFailure::Track(item, playback_id, error) => {
                 fail_track(guild_id, player, announcer, &item, playback_id, &error).await;
             }
-            Some(WorkerFailure::Preparation(item, playback_id, error, unavailable)) => {
-                let Ok(transition) = player.preparation_failed(playback_id, unavailable).await
+            WorkerFailure::Preparation(item, playback_id, error, unavailable) => {
+                let Ok(transition) = player
+                    .preparation_failed(playback_id, unavailable, connected)
+                    .await
                 else {
                     continue;
                 };
@@ -178,7 +189,6 @@ async fn report_failures(
                     )
                     .await;
             }
-            None => {}
         }
     }
 }

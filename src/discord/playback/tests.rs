@@ -128,6 +128,35 @@ fn played(id: u128, volume_percent: u16) -> VoiceAction {
 }
 
 #[tokio::test]
+async fn a_failed_first_preparation_only_holds_an_established_connection() {
+    for connected in [false, true] {
+        let session = Session::start(Duration::from_secs(900)).await;
+        if connected {
+            session.player.join(VOICE_CHANNEL).await.unwrap();
+        }
+        session.voice.refuse("source-1");
+        session
+            .player
+            .enqueue(item(1), VOICE_CHANNEL)
+            .await
+            .unwrap();
+        time::timeout(
+            Duration::from_secs(3),
+            session.voice.settle(if connected { 3 } else { 2 }),
+        )
+        .await
+        .unwrap();
+        let snapshot = session.player.snapshot().await.unwrap();
+        assert_eq!(
+            snapshot.voice_channel_id,
+            connected.then_some(VOICE_CHANNEL)
+        );
+        assert_eq!(session.player.join(VOICE_CHANNEL).await.is_ok(), !connected);
+        session.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn a_channel_that_refuses_leaves_the_session_holding_nothing() {
     let session = Session::start(Duration::from_secs(900)).await;
     session.voice.refuse_the_channel();
