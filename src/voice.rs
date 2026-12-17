@@ -24,6 +24,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     audio::{AudioPipeline, StreamHealth},
+    player::PlaybackId,
     source::TrackMetadata,
 };
 
@@ -51,10 +52,14 @@ pub trait VoiceGateway: Send + Sync + 'static {
     async fn play(
         &self,
         channel_id: u64,
+        playback_id: PlaybackId,
         prepared: Prepared,
         volume: f32,
         ended: Arc<dyn TrackEnded>,
     ) -> Result<(), VoiceError>;
+
+    /// Read the position only if the mixer is playing the requested attempt.
+    async fn position(&self, playback_id: PlaybackId) -> Option<std::time::Duration>;
 
     async fn pause(&self);
     async fn resume(&self);
@@ -182,7 +187,13 @@ pub struct SongbirdGateway {
     /// Held here rather than by the worker so that pausing and setting a level
     /// are things done to a voice channel rather than things the worker has to
     /// keep bookkeeping for.
-    active: Mutex<Option<(TrackHandle, tokio_util::sync::DropGuard)>>,
+    active: Mutex<Option<ActiveTrack>>,
+}
+
+struct ActiveTrack {
+    id: PlaybackId,
+    handle: TrackHandle,
+    cancel: tokio_util::sync::DropGuard,
 }
 
 impl SongbirdGateway {
@@ -243,7 +254,7 @@ impl SongbirdGateway {
         apply: impl Fn(&TrackHandle) -> songbird::error::TrackResult<()>,
     ) {
         let active = self.active.lock().await;
-        let Some((handle, _)) = active.as_ref() else {
+        let Some(ActiveTrack { handle, .. }) = active.as_ref() else {
             return;
         };
         if let Err(error) = apply(handle) {
@@ -292,6 +303,7 @@ impl VoiceGateway for SongbirdGateway {
     async fn play(
         &self,
         channel_id: u64,
+        playback_id: PlaybackId,
         prepared: Prepared,
         volume: f32,
         ended: Arc<dyn TrackEnded>,
@@ -301,8 +313,23 @@ impl VoiceGateway for SongbirdGateway {
         let call = self.connect(channel_id).await?;
         let track = playback_track(prepared, volume, EndedEvent { health, ended });
         let handle = call.lock().await.play_only(track);
-        *self.active.lock().await = Some((handle, cancel));
+        *self.active.lock().await = Some(ActiveTrack {
+            id: playback_id,
+            handle,
+            cancel,
+        });
         Ok(())
+    }
+
+    async fn position(&self, playback_id: PlaybackId) -> Option<std::time::Duration> {
+        // Release the lock before asking the mixer so a slow response cannot block stop.
+        let handle = {
+            let active = self.active.lock().await;
+            let track = active.as_ref().filter(|track| track.id == playback_id)?;
+            track.handle.clone()
+        };
+        let state = handle.get_info().await.ok()?;
+        matches!(state.playing, PlayMode::Play | PlayMode::Pause).then_some(state.position)
     }
 
     async fn pause(&self) {
@@ -319,7 +346,7 @@ impl VoiceGateway for SongbirdGateway {
     }
 
     async fn stop(&self) {
-        if let Some((handle, cancel)) = self.active.lock().await.take() {
+        if let Some(ActiveTrack { handle, cancel, .. }) = self.active.lock().await.take() {
             // Unblock the mixer even when it cannot yet process the stop command.
             drop(cancel);
             let _ = handle.stop();
@@ -566,7 +593,7 @@ pub mod fake {
     use async_trait::async_trait;
     use tokio::sync::Notify;
 
-    use super::{Prepared, TrackEnded, VoiceError, VoiceGateway};
+    use super::{PlaybackId, Prepared, TrackEnded, VoiceError, VoiceGateway};
     use crate::source::TrackMetadata;
 
     /// One thing that happened to a voice channel.
@@ -588,6 +615,8 @@ pub mod fake {
     #[derive(Default)]
     struct State {
         actions: Vec<VoiceAction>,
+        position: Option<(PlaybackId, std::time::Duration)>,
+        position_gate: Option<Arc<tokio::sync::Barrier>>,
         /// Source ids `prepare` should refuse, and why.
         unplayable: Vec<String>,
         /// Whether taking the voice channel fails, as a driver failure does.
@@ -607,6 +636,15 @@ pub mod fake {
         #[must_use]
         pub fn new() -> Self {
             Self::default()
+        }
+
+        pub fn delay_position(&self, gate: Arc<tokio::sync::Barrier>) {
+            self.state.lock().unwrap().position_gate = Some(gate);
+        }
+
+        pub fn set_position(&self, elapsed: std::time::Duration) {
+            let mut state = self.state.lock().unwrap();
+            state.position.as_mut().unwrap().1 = elapsed;
         }
 
         /// Makes the voice channel refuse to be taken.
@@ -738,6 +776,7 @@ pub mod fake {
         async fn play(
             &self,
             channel_id: u64,
+            playback_id: PlaybackId,
             prepared: Prepared,
             volume: f32,
             ended: Arc<dyn TrackEnded>,
@@ -748,16 +787,31 @@ pub mod fake {
                 ));
             }
             let source_id: String = prepared.take();
-            self.state
-                .lock()
-                .expect("fake voice state is not poisoned")
-                .ended = Some(ended);
+            {
+                let mut state = self.state.lock().unwrap();
+                state.ended = Some(ended);
+                state.position = Some((playback_id, std::time::Duration::ZERO));
+            }
             self.record(VoiceAction::Played {
                 channel_id,
                 source_id,
                 volume_percent: percent(volume),
             });
             Ok(())
+        }
+
+        async fn position(&self, playback_id: PlaybackId) -> Option<std::time::Duration> {
+            let gate = self.state.lock().unwrap().position_gate.take();
+            if let Some(gate) = gate {
+                gate.wait().await;
+                gate.wait().await;
+            }
+            let state = self.state.lock().unwrap();
+            state.ended.as_ref()?;
+            state
+                .position
+                .filter(|(id, _)| *id == playback_id)
+                .map(|(_, elapsed)| elapsed)
         }
 
         async fn pause(&self) {

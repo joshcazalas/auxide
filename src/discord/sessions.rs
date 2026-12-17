@@ -14,6 +14,7 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Clone)]
 pub(super) struct GuildSession {
     pub(super) player: GuildPlayerHandle,
+    pub(super) voice: Arc<dyn crate::voice::VoiceGateway>,
 }
 
 pub(super) struct RunningSession {
@@ -79,7 +80,7 @@ impl BotRuntime {
             self.observability.clone(),
             cancellation.clone(),
         ));
-        let session = GuildSession { player };
+        let session = GuildSession { player, voice };
         sessions.insert(
             guild_id,
             Some(RunningSession {

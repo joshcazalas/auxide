@@ -331,7 +331,10 @@ async fn start_track(
         item: item.clone(),
         announcer: announcer.clone(),
     });
-    if let Err(error) = voice.play(channel_id, prepared, volume, ended).await {
+    if let Err(error) = voice
+        .play(channel_id, playback_id, prepared, volume, ended)
+        .await
+    {
         // Whether the channel or the track is at fault decides what to do next,
         // and the error already says which. Advancing past a track the channel
         // refused would work through the whole queue at a quarter of a minute
@@ -371,6 +374,7 @@ async fn start_track(
                     "Now playing",
                     &item.track,
                     item.requested_by,
+                    None,
                     None,
                 )),
             )

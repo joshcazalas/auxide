@@ -40,6 +40,8 @@ impl QueueItem {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PlayerSnapshot {
+    /// Identifies the exact playback attempt represented by this snapshot.
+    pub playback_id: PlaybackId,
     pub current: Option<QueueItem>,
     pub pending: Vec<QueueItem>,
     pub voice_channel_id: Option<u64>,
@@ -1050,6 +1052,7 @@ impl GuildPlayer {
 
     fn snapshot(&self) -> PlayerSnapshot {
         PlayerSnapshot {
+            playback_id: self.playback_id,
             current: self.current.clone(),
             pending: self.pending.iter().cloned().collect(),
             voice_channel_id: self.voice_channel_id,
