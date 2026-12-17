@@ -72,7 +72,14 @@ impl SourceResolver for StubSource {
         Ok(())
     }
 
-    async fn playlist(&self, _url: &Url) -> Result<Option<Playlist>, SourceError> {
+    async fn playlist(&self, url: &Url) -> Result<Option<Playlist>, SourceError> {
+        if url.path() == "/playlist" {
+            return Ok(Some(Playlist {
+                title: None,
+                tracks: vec![self.inspect(url).await?, Self::track("bbb", "Second")],
+                total: 2,
+            }));
+        }
         Ok(None)
     }
 }
@@ -322,6 +329,75 @@ async fn a_lookup_never_answers_the_room() {
 
     cancellation.cancel();
     time::sleep(Duration::from_millis(50)).await;
+}
+
+#[tokio::test]
+async fn a_pending_play_cannot_undo_a_stop_or_departure() {
+    for (control, url) in [
+        ("stop", "https://youtu.be/late"),
+        ("leave", "https://www.youtube.com/playlist?list=late"),
+    ] {
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        let voice = FakeVoice::new();
+        let (fake, cancel, _token) = start_with_source(
+            voice.clone(),
+            StubSource {
+                lookup: Some(gate.clone()),
+            },
+        )
+        .await;
+        command_reply(&fake, "join", vec![]).await;
+        let request = fake.command("play", vec![string_option("query", url)]);
+        let interrupt = async {
+            time::timeout(Duration::from_secs(5), gate.wait())
+                .await
+                .unwrap();
+            command_reply(&fake, control, vec![]).await;
+            time::timeout(Duration::from_secs(5), voice.settle(2))
+                .await
+                .unwrap();
+            assert_eq!(voice.actions().last(), Some(&VoiceAction::Left));
+            gate.wait().await;
+        };
+        let (reply, ()) = tokio::join!(fake.interact_as(REQUESTER_ID, request), interrupt);
+        assert!(reply.is_ephemeral());
+        assert!(
+            reply.body["content"]
+                .as_str()
+                .unwrap()
+                .contains("session ended")
+        );
+        assert_eq!(
+            command_reply(&fake, "queue", vec![]).await["content"],
+            "The queue is empty."
+        );
+        assert_eq!(voice.actions().len(), 2);
+        cancel.cancel();
+    }
+}
+
+#[tokio::test]
+async fn an_old_search_cannot_refill_a_stopped_queue() {
+    let (fake, cancel, _token) = start(FakeVoice::new()).await;
+    command_reply(&fake, "join", vec![]).await;
+    let search = command_reply(&fake, "play", vec![string_option("query", "song")]).await;
+    let old = search["components"][0]["components"][0]["custom_id"]
+        .as_str()
+        .unwrap();
+    command_reply(&fake, "stop", vec![]).await;
+    let reply = fake.interact_as(REQUESTER_ID, fake.button(old)).await;
+    assert!(reply.is_ephemeral());
+    assert!(
+        reply.body["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("session ended")
+    );
+    assert_eq!(
+        command_reply(&fake, "queue", vec![]).await["content"],
+        "The queue is empty."
+    );
+    cancel.cancel();
 }
 
 #[tokio::test]

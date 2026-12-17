@@ -897,11 +897,11 @@ impl BotRuntime {
             let snapshot = authorization.session.player.snapshot().await?;
             Placement::Next(snapshot.playback_id, snapshot.voice_channel_id)
         } else {
-            Placement::Back
+            Placement::Back(authorization.session.player.queue_session())
         };
         if let Ok(url) = Url::parse(query) {
             // Single video inspection rejects playlist-only links without expanding them.
-            if placement == Placement::Back {
+            if let Placement::Back(queue_session) = placement {
                 let result = self.resolver.playlist(&url).await;
                 self.observability.record_source_resolution(result.is_ok());
                 if let Some(playlist) = result? {
@@ -910,6 +910,7 @@ impl BotRuntime {
                         .enqueue_playlist(
                             &authorization,
                             voice_channel_id,
+                            queue_session,
                             &url,
                             playlist,
                             bool_option(command, "skip-duplicates"),
@@ -1091,6 +1092,7 @@ impl BotRuntime {
         command: &CommandInteraction,
         authorization: Authorization,
     ) -> Result<InteractionReply> {
+        let queue_session = authorization.session.player.queue_session();
         let history = authorization.session.player.history().await?;
         if history.is_empty() {
             bail!("nothing has played yet");
@@ -1117,7 +1119,7 @@ impl BotRuntime {
                     &authorization,
                     voice_channel_id,
                     item.track.clone(),
-                    Placement::Back,
+                    Placement::Back(queue_session),
                     Duplicates::Allow,
                 )
                 .await;
@@ -1169,6 +1171,7 @@ impl BotRuntime {
             attachment_option(command, "file").context("attach a file that /export made")?;
         Export::check_size(attachment.size as usize)?;
 
+        let queue_session = authorization.session.player.queue_session();
         let body = attachment
             .download()
             .await
@@ -1202,6 +1205,7 @@ impl BotRuntime {
                 tracks,
                 voice_channel_id,
                 bool_option(command, "skip-duplicates"),
+                queue_session,
             )
             .await?;
         // Say what was left behind, the way a playlist already does. A file
@@ -1232,6 +1236,7 @@ impl BotRuntime {
         &self,
         authorization: &Authorization,
         voice_channel_id: u64,
+        queue_session: Uuid,
         url: &Url,
         playlist: Playlist,
         skip_duplicates: bool,
@@ -1255,7 +1260,7 @@ impl BotRuntime {
         let bulk = authorization
             .session
             .player
-            .enqueue_batch(items, voice_channel_id, skip_duplicates)
+            .enqueue_batch(items, voice_channel_id, skip_duplicates, queue_session)
             .await?;
 
         let title = playlist
@@ -2541,7 +2546,7 @@ mod tests {
     fn stale_duplicate_confirmations_expire_with_the_search_picker() {
         let choice = PendingSearch {
             duplicates: Duplicates::Confirm(crate::player::PlaybackId::default(), Some(10)),
-            placement: Placement::Back,
+            placement: Placement::Back(Uuid::new_v4()),
             created_at: Instant::now().checked_sub(SEARCH_SELECTION_TTL).unwrap(),
             guild_id: 1,
             response_channel_id: 2,

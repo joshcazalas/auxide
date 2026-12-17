@@ -28,7 +28,8 @@ pub(crate) enum Duplicates {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Placement {
-    Back,
+    /// A queue append can outlive a track change, but not a stop or departure.
+    Back(Uuid),
     /// Capture the attempt even in an empty queue, and its connected or parked state.
     Next(PlaybackId, Option<u64>),
 }
@@ -319,6 +320,7 @@ struct GuildPlayer {
     /// Also keep the channel where listeners asked for the final notice.
     scheduled_stop: Option<(StopWhen, u64)>,
     target: watch::Sender<(Option<PlaybackId>, Option<u64>)>,
+    queue_session: watch::Sender<Uuid>,
     max_tracks: usize,
     playback_id: PlaybackId,
     current: Option<QueueItem>,
@@ -410,10 +412,11 @@ impl GuildPlayer {
             PlayerCommand::EnqueueAll {
                 items,
                 skip_duplicates,
-                voice_channel_id,
+                voice_channel_id: channel,
+                queue_session: session,
                 reply,
             } => {
-                let result = self.enqueue_all(items, voice_channel_id, skip_duplicates);
+                let result = self.enqueue_all(items, channel, skip_duplicates, session);
                 if let Ok(bulk) = &result {
                     self.emit(bulk.transition.clone()).await;
                 }
@@ -611,6 +614,11 @@ impl GuildPlayer {
         placement: Placement,
         duplicates: Duplicates,
     ) -> Result<PlayerTransition, PlayerError> {
+        if let Placement::Back(session) = placement
+            && session != *self.queue_session.borrow()
+        {
+            return Err(PlayerError::SessionChanged);
+        }
         if self.len() >= self.max_tracks {
             return Err(PlayerError::QueueFull {
                 max_tracks: self.max_tracks,
@@ -666,7 +674,7 @@ impl GuildPlayer {
 
         match placement {
             Placement::Next(..) => self.pending.push_front(item),
-            Placement::Back => self.pending.push_back(item),
+            Placement::Back(_) => self.pending.push_back(item),
         }
         self.rotate_requesters();
         // A parked queue resumes its original track before any new requests.
@@ -683,7 +691,11 @@ impl GuildPlayer {
         items: Vec<QueueItem>,
         voice_channel_id: u64,
         skip_duplicates: bool,
+        queue_session: Uuid,
     ) -> Result<BulkEnqueue, PlayerError> {
+        if queue_session != *self.queue_session.borrow() {
+            return Err(PlayerError::SessionChanged);
+        }
         let offered = items.len();
         let room = self.max_tracks.saturating_sub(self.len());
         if room == 0 {
@@ -718,7 +730,12 @@ impl GuildPlayer {
         let mut items = items.into_iter();
         let directive = if let Some(first) = items.next() {
             let directive = self
-                .enqueue(first, voice_channel_id, Placement::Back, Duplicates::Allow)?
+                .enqueue(
+                    first,
+                    voice_channel_id,
+                    Placement::Back(queue_session),
+                    Duplicates::Allow,
+                )?
                 .directive;
             if let Some(last) = items.as_slice().last() {
                 self.text_channel_id = Some(last.response_channel_id);
@@ -837,6 +854,7 @@ impl GuildPlayer {
         directive: PlaybackDirective,
         origin: Option<u64>,
     ) -> PlayerTransition {
+        self.queue_session.send_replace(Uuid::new_v4());
         self.clear();
         let mut transition = self.transition(directive);
         transition.snapshot.text_channel_id = origin;
@@ -845,6 +863,7 @@ impl GuildPlayer {
 
     fn stop(&mut self) -> PlayerTransition {
         let had_tracks = !self.is_empty();
+        self.queue_session.send_replace(Uuid::new_v4());
         self.clear();
         let directive = if had_tracks {
             PlaybackDirective::StopAndDisconnect
@@ -1021,6 +1040,7 @@ impl GuildPlayer {
         if self.voice_channel_id.take().is_none() {
             return Err(PlayerError::NotConnected);
         }
+        self.queue_session.send_replace(Uuid::new_v4());
         self.failed_predecessor = None;
         self.scheduled_stop = None;
         // Held rather than merely stopped, so coming back knows to start the
@@ -1331,6 +1351,8 @@ pub enum PlayerError {
     },
     #[error("the track changed while you were choosing. Please try again")]
     TrackChanged,
+    #[error("the listening session ended before this request finished. Please try again")]
+    SessionChanged,
     #[error("turn off shuffle and repeat-single before using /play-next")]
     OrderConflict,
     #[error("turn off fair queueing with /fairqueue mode:off before changing the order")]
