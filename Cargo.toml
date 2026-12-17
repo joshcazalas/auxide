@@ -49,6 +49,8 @@ rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 tempfile = "3.0"
+# Advance sleep timers and interaction expiry without waiting minutes in CI.
+tokio = { version = "1.0", features = ["test-util"] }
 # Serving the gateway side of a fake Discord. Pinned to the copy Songbird
 # already pulls in, so this adds no second WebSocket stack to the build.
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }

@@ -1,9 +1,9 @@
 //! The real runtime, against a Discord that does not exist.
 //!
-//! Everything here is decided before Auxide does any work, and cannot be
-//! changed afterwards: Discord fixes an interaction's audience when it is first
-//! acknowledged. A wrong answer is therefore unrecoverable at runtime and, until
-//! this existed, invisible in the test suite.
+//! Individual interactions check who sees each reply. The sessions module
+//! follows multiple listeners and tracks through the same running bot.
+
+mod sessions;
 
 use std::{sync::Arc, time::Duration};
 
@@ -16,7 +16,7 @@ use url::Url;
 use crate::{
     config::Config,
     discord::{Overrides, run_with},
-    fake_discord::{FakeDiscord, string_option},
+    fake_discord::{FakeDiscord, REQUESTER_ID, string_option},
     source::{Playlist, ResolvedAudio, SourceError, SourceResolver, TrackMetadata},
     voice::fake::{FakeVoice, VoiceAction},
 };
@@ -57,7 +57,11 @@ impl SourceResolver for StubSource {
         if url.as_str().contains("broken") {
             return Err(SourceError::LiveStream);
         }
-        Ok(Self::track("aaa", "A Resolved Track"))
+        let id = url.query_pairs().find(|(key, _)| key == "v").map_or_else(
+            || url.path().trim_start_matches('/').to_owned(),
+            |(_, id)| id.into_owned(),
+        );
+        Ok(Self::track(&id, &format!("Track {id}")))
     }
 
     async fn resolve(&self, _track: &TrackMetadata) -> Result<ResolvedAudio, SourceError> {
@@ -158,17 +162,18 @@ async fn command_reply(
     name: &str,
     options: Vec<serde_json::Value>,
 ) -> serde_json::Value {
-    let started = fake.requests().len();
-    let mut interaction = fake.command(name, options);
-    interaction["id"] = (500 + started).to_string().into();
-    interaction["token"] = format!("test-token-{started}").into();
-    fake.dispatch("INTERACTION_CREATE", interaction);
-    fake.settle(started + 2).await.unwrap();
-    fake.requests_since(started)
-        .into_iter()
-        .find(|r| r.method == "PATCH")
-        .expect("command reply")
-        .body
+    command_reply_as(fake, REQUESTER_ID, name, options).await
+}
+
+async fn command_reply_as(
+    fake: &FakeDiscord,
+    who: u64,
+    name: &str,
+    options: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let reply = fake.interact_as(who, fake.command(name, options)).await;
+    assert_eq!(reply.method, "PATCH", "/{name}: {:?}", reply.body);
+    reply.body
 }
 
 #[tokio::test]
@@ -232,7 +237,7 @@ async fn a_url_answers_the_room() {
     assert!(
         requests
             .iter()
-            .any(|r| r.method == "PATCH" && r.body["embeds"][0]["title"] == "A Resolved Track"),
+            .any(|r| r.method == "PATCH" && r.body["embeds"][0]["title"] == "Track abcdefghijk"),
         "{requests:?}"
     );
 
@@ -242,7 +247,7 @@ async fn a_url_answers_the_room() {
         .unwrap();
     assert!(voice.actions().contains(&VoiceAction::Played {
         channel_id: crate::fake_discord::VOICE_CHANNEL_ID,
-        source_id: "aaa".to_owned(),
+        source_id: "abcdefghijk".to_owned(),
         volume_percent: 50,
     }));
     cancellation.cancel();
@@ -321,7 +326,6 @@ async fn a_lookup_never_answers_the_room() {
 
 #[tokio::test]
 async fn leaving_during_a_lookup_does_not_start_playback_in_the_old_room() {
-    use crate::fake_discord::{GUILD_ID, REQUESTER_ID};
     let gate = Arc::new(tokio::sync::Barrier::new(2));
     let voice = FakeVoice::new();
     let (fake, cancel, _token) = start_with_source(
@@ -345,10 +349,7 @@ async fn leaving_during_a_lookup_does_not_start_playback_in_the_old_room() {
     time::timeout(Duration::from_secs(5), gate.wait())
         .await
         .unwrap();
-    fake.dispatch("VOICE_STATE_UPDATE",serde_json::json!({
-        "guild_id":GUILD_ID.to_string(), "channel_id":null, "user_id":REQUESTER_ID.to_string(), "session_id":"requester-session",
-        "deaf":false,"mute":false,"self_deaf":false,"self_mute":false,"self_video":false,"suppress":false,"request_to_speak_timestamp":null
-    }));
+    fake.voice_state(REQUESTER_ID, None);
     // A subsequent lookup confirms the gateway processed the departure.
     let mut lookup = fake.command("queue", vec![]);
     lookup["id"] = "501".into();
@@ -382,15 +383,7 @@ async fn retrying_a_spent_picker_keeps_its_new_duplicate_prompt_intact() {
     let old = picker["components"][0]["components"][0]["custom_id"]
         .as_str()
         .unwrap();
-    let click = async |id: &str| {
-        let start = fake.requests().len();
-        let mut event = fake.button(id);
-        event["id"] = format!("{}", 900 + start).into();
-        event["token"] = format!("click-{start}").into();
-        fake.dispatch("INTERACTION_CREATE", event);
-        fake.settle(start + 1).await.unwrap();
-        fake.requests_since(start).remove(0)
-    };
+    let click = async |id: &str| fake.interact_as(REQUESTER_ID, fake.button(id)).await;
     let prompt = click(old).await;
     assert_eq!(prompt.callback_type(), Some(7));
     let cancel_id = prompt.body["data"]["components"][0]["components"][1]["custom_id"]
@@ -439,7 +432,7 @@ async fn duplicate_requests_get_a_private_single_use_confirmation() {
     fake.settle(start + 2).await.unwrap();
     let feedback = fake.requests_since(start);
     assert_eq!(feedback[0].callback_type(), Some(7));
-    assert_eq!(feedback[1].body["embeds"][0]["title"], "A Resolved Track");
+    assert_eq!(feedback[1].body["embeds"][0]["title"], "Track aaa");
     let start = fake.requests().len();
     let mut repeat = fake.button(id);
     repeat["id"] = "912".into();
@@ -454,7 +447,7 @@ async fn duplicate_requests_get_a_private_single_use_confirmation() {
     );
     let queue = command_reply(&fake, "queue", vec![]).await;
     let text = queue["embeds"][0]["description"].as_str().unwrap();
-    assert_eq!(text.matches("A Resolved Track").count(), 2);
+    assert_eq!(text.matches("Track aaa").count(), 2);
     cancel.cancel();
 }
 

@@ -16,7 +16,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     fmt::Write as _,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result, bail};
@@ -40,7 +40,10 @@ use serenity::{
     model::voice::VoiceState,
 };
 use songbird::{SerenityInit, Songbird};
-use tokio::{sync::Mutex, time};
+use tokio::{
+    sync::Mutex,
+    time::{self, Instant},
+};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;

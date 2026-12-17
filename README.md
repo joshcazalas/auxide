@@ -183,10 +183,14 @@ port. Observability defaults to `127.0.0.1:9090`.
 
 ## Current validation boundary
 
-Unit tests and Nix/OCI builds can be completed without the application token. Everything that
-depends on a real gateway, real voice, and real YouTube is proven in a private test guild
-instead; the exact procedure is in the operator guide, and it is what a release should be cut
-against.
+The Rust suite runs the bot against a local Discord gateway and HTTP API. It sends slash
+commands, button clicks and voice events from multiple listeners, then checks both the replies
+and the tracks handed to the simulated voice channel. To run just these listening sessions,
+use `nix develop --command cargo test --locked --lib gateway_tests::sessions`.
+
+These tests need no Discord token. The separate [YouTube checks](#nix-updates-and-youtube-checks)
+exercise the live source. To verify Discord voice connections and what listeners actually hear,
+use the [private server checks](docs/operator-guide.md#5-private-guild-acceptance-gate).
 
 ## License
 
