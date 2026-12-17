@@ -1299,3 +1299,21 @@ async fn rejects_cross_channel_enqueue_while_active() {
     player.shutdown().await.unwrap();
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn late_join_errors_cannot_park_a_retry_in_the_same_room() {
+    for with_track in [false, true] {
+        let (player, _effects, _actor) =
+            spawn_guild_player(7, 8, 16, 1, Duration::from_secs(30), 50);
+        let first = player.join(10).await.unwrap();
+        player.stop().await.unwrap();
+        let next = if with_track {
+            player.enqueue(item(2), 10).await.unwrap()
+        } else {
+            player.join(10).await.unwrap()
+        };
+        assert!(player.park_in(10, first.playback_id).await.is_err());
+        assert_eq!(player.snapshot().await.unwrap(), next.snapshot);
+        assert!(player.park_in(10, next.playback_id).await.is_ok());
+    }
+}
