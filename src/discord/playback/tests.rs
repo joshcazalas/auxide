@@ -84,6 +84,10 @@ struct Session {
 
 impl Session {
     async fn start(idle_timeout: Duration) -> Self {
+        Self::with_config(idle_timeout, config()).await
+    }
+
+    async fn with_config(idle_timeout: Duration, config: Arc<Config>) -> Self {
         let (player, transitions, _actor) =
             spawn_guild_player(GUILD, 100, 128, 1, idle_timeout, 50);
         let voice = FakeVoice::new();
@@ -93,7 +97,7 @@ impl Session {
         let discord = crate::fake_discord::FakeDiscord::start().await.unwrap();
         let announcer = Announcer {
             http: Arc::new(build_http("not-a-real-token", Some(&discord.api_base))),
-            config: config(),
+            config,
         };
         let worker = tokio::spawn(playback_worker(
             GUILD,
@@ -324,6 +328,60 @@ async fn repeated_preparation_failures_park_the_queue_until_manual_retry() {
         .unwrap();
     assert_eq!(session.voice.actions().last(), Some(&played(1, 50)));
     session.finish().await;
+}
+
+#[tokio::test]
+async fn controls_during_connection_prevent_stale_audio_and_announcements() {
+    for stop in [true, false] {
+        let mut settings = config();
+        Arc::make_mut(&mut settings)
+            .discord
+            .guilds
+            .push(toml::from_str(&format!("guild_id = {GUILD}\nannounce_tracks = true")).unwrap());
+        let session = Session::with_config(Duration::from_secs(900), settings).await;
+        session
+            .player
+            .enqueue(item(1), VOICE_CHANNEL)
+            .await
+            .unwrap();
+        session
+            .player
+            .enqueue_all(vec![item(2), item(3)], VOICE_CHANNEL)
+            .await
+            .unwrap();
+        let deadline = Duration::from_secs(5);
+        time::timeout(deadline, session.voice.settle(2))
+            .await
+            .unwrap();
+        // Track two starts automatically, so it would normally get a card.
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        session.voice.delay_connection(gate.clone());
+        session.voice.finish_track().await;
+        time::timeout(deadline, gate.wait()).await.unwrap();
+        if stop {
+            session.player.stop().await.unwrap();
+        } else {
+            session.player.skip().await.unwrap();
+        }
+        time::timeout(deadline, gate.wait()).await.unwrap();
+        time::timeout(deadline, session.voice.settle(if stop { 4 } else { 5 }))
+            .await
+            .unwrap();
+        let actions = session.voice.actions();
+        assert!(!actions.contains(&played(2, 50)), "{actions:?}");
+        if stop {
+            assert_eq!(actions.last(), Some(&VoiceAction::Left));
+            assert!(session.discord.requests().is_empty());
+        } else {
+            assert_eq!(actions.last(), Some(&played(3, 50)));
+            session.discord.settle(1).await.unwrap();
+            assert_eq!(
+                session.discord.requests()[0].body["embeds"][0]["title"],
+                "Track 3"
+            );
+        }
+        session.finish().await;
+    }
 }
 
 #[tokio::test]

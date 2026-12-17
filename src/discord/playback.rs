@@ -331,7 +331,7 @@ async fn start_track(
         announcer: announcer.clone(),
     });
     if let Err(error) = voice
-        .play(channel_id, playback_id, prepared, volume, ended)
+        .play(player, channel_id, playback_id, prepared, volume, ended)
         .await
     {
         // Whether the channel or the track is at fault decides what to do next,
@@ -352,6 +352,11 @@ async fn start_track(
             playback_id,
             error.to_string(),
         ));
+    }
+    // The join succeeded even if the target changed while connecting. Let
+    // the queued control handle that connection without announcing old audio.
+    if player.playback_target() != (Some(playback_id), Some(channel_id)) {
+        return StartTrackOutcome::Started;
     }
     tracing::info!(
         guild_id,
