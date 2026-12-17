@@ -24,7 +24,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     audio::{AudioPipeline, StreamHealth},
-    player::PlaybackId,
+    player::{GuildPlayerHandle, PlaybackId},
     source::TrackMetadata,
 };
 
@@ -48,9 +48,10 @@ pub trait VoiceGateway: Send + Sync + 'static {
     /// Takes a voice channel without playing anything through it.
     async fn join(&self, channel_id: u64) -> Result<(), VoiceError>;
 
-    /// Joins `channel_id` if needed and plays, replacing anything already playing.
+    /// Join, then submit only if the player still wants this attempt.
     async fn play(
         &self,
+        player: &GuildPlayerHandle,
         channel_id: u64,
         playback_id: PlaybackId,
         prepared: Prepared,
@@ -302,6 +303,7 @@ impl VoiceGateway for SongbirdGateway {
 
     async fn play(
         &self,
+        player: &GuildPlayerHandle,
         channel_id: u64,
         playback_id: PlaybackId,
         prepared: Prepared,
@@ -312,7 +314,15 @@ impl VoiceGateway for SongbirdGateway {
         let cancel = health.cancel_on_drop();
         let call = self.connect(channel_id).await?;
         let track = playback_track(prepared, volume, EndedEvent { health, ended });
-        let handle = call.lock().await.play_only(track);
+        let handle = {
+            let mut call = call.lock().await;
+            let Some(handle) =
+                player.submit_if_current(playback_id, channel_id, || call.play_only(track))
+            else {
+                return Ok(());
+            };
+            handle
+        };
         *self.active.lock().await = Some(ActiveTrack {
             id: playback_id,
             handle,
@@ -593,7 +603,7 @@ pub mod fake {
     use async_trait::async_trait;
     use tokio::sync::Notify;
 
-    use super::{PlaybackId, Prepared, TrackEnded, VoiceError, VoiceGateway};
+    use super::{GuildPlayerHandle, PlaybackId, Prepared, TrackEnded, VoiceError, VoiceGateway};
     use crate::source::TrackMetadata;
 
     /// One thing that happened to a voice channel.
@@ -617,6 +627,7 @@ pub mod fake {
         actions: Vec<VoiceAction>,
         position: Option<(PlaybackId, std::time::Duration)>,
         position_gate: Option<Arc<tokio::sync::Barrier>>,
+        connection_gate: Option<Arc<tokio::sync::Barrier>>,
         /// Source ids `prepare` should refuse, and why.
         unplayable: Vec<String>,
         /// Whether taking the voice channel fails, as a driver failure does.
@@ -640,6 +651,10 @@ pub mod fake {
 
         pub fn delay_position(&self, gate: Arc<tokio::sync::Barrier>) {
             self.state.lock().unwrap().position_gate = Some(gate);
+        }
+
+        pub fn delay_connection(&self, gate: Arc<tokio::sync::Barrier>) {
+            self.state.lock().unwrap().connection_gate = Some(gate);
         }
 
         pub fn set_position(&self, elapsed: std::time::Duration) {
@@ -775,6 +790,7 @@ pub mod fake {
 
         async fn play(
             &self,
+            player: &GuildPlayerHandle,
             channel_id: u64,
             playback_id: PlaybackId,
             prepared: Prepared,
@@ -786,16 +802,22 @@ pub mod fake {
                     "establishing connection failed".to_owned(),
                 ));
             }
-            let source_id: String = prepared.take();
-            {
+            let gate = self.state.lock().unwrap().connection_gate.take();
+            if let Some(gate) = gate {
+                gate.wait().await;
+                gate.wait().await;
+            }
+            player.submit_if_current(playback_id, channel_id, || {
+                let source_id: String = prepared.take();
                 let mut state = self.state.lock().unwrap();
                 state.ended = Some(ended);
                 state.position = Some((playback_id, std::time::Duration::ZERO));
-            }
-            self.record(VoiceAction::Played {
-                channel_id,
-                source_id,
-                volume_percent: percent(volume),
+                drop(state);
+                self.record(VoiceAction::Played {
+                    channel_id,
+                    source_id,
+                    volume_percent: percent(volume),
+                });
             });
             Ok(())
         }

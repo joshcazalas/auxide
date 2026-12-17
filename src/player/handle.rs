@@ -435,6 +435,19 @@ impl GuildPlayerHandle {
         *self.target.borrow()
     }
 
+    /// Hold the watch read guard only for the synchronous mixer submission.
+    /// The actor publishes its new target before acknowledging a stop or skip,
+    /// so it cannot acknowledge one between this check and the submission.
+    pub(crate) fn submit_if_current<T>(
+        &self,
+        playback: PlaybackId,
+        channel: u64,
+        submit: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let target = self.target.borrow();
+        (*target == (Some(playback), Some(channel))).then(submit)
+    }
+
     pub(crate) async fn park_in(
         &self,
         channel_id: u64,
