@@ -177,7 +177,7 @@ impl AudioPipeline {
 impl ChunkedHttpRequest {
     pub(super) async fn reach(&self, wanted: u64) -> Result<MediaReach> {
         let total = self.probe_length().await;
-        let mut stream = self.open(0);
+        let mut stream = tokio::io::AsyncReadExt::take(self.open(0), wanted);
         let mut fetched = 0;
         let mut buffer = vec![0_u8; 64 * 1024];
         while fetched < wanted {
