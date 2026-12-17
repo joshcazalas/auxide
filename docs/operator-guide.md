@@ -213,6 +213,10 @@ sudo systemd-run --wait --pipe --collect \
 That prints the same description the service logs, read from the same credential, so comparing the
 two is how you confirm a running service is on the configuration you think it is.
 
+With the example token path, Auxide reads the token from the calling unit’s
+`CREDENTIALS_DIRECTORY`. The transient admin unit can register commands before
+the main service starts. Explicit custom token paths are used as written.
+
 Register the commands once, then start the service. Registration is global, so a server added
 later needs no repeat:
 

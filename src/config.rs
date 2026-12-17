@@ -446,6 +446,18 @@ impl Config {
     ///
     /// Returns an error when the secret file cannot be read, is empty, or exceeds the size cap.
     pub fn load_discord_token(&self) -> Result<SecretString, ConfigError> {
+        let directory = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+        self.load_token_from(directory.as_deref())
+    }
+
+    fn load_token_from(&self, directory: Option<&Path>) -> Result<SecretString, ConfigError> {
+        // Each systemd unit receives a separate copy, including auxide-admin.
+        // An explicitly configured path still takes precedence.
+        if self.discord.token_file == Path::new("/run/credentials/auxide.service/discord-token")
+            && let Some(directory) = directory.filter(|path| path.is_absolute())
+        {
+            return read_secret(&directory.join("discord-token"));
+        }
         read_secret(&self.discord.token_file)
     }
 
@@ -594,6 +606,33 @@ enabled = true
             "not-a-real-token"
         );
         assert!(!format!("{loaded:?}").contains("not-a-real-token"));
+    }
+
+    #[test]
+    fn registration_uses_its_own_credentials_and_respects_custom_paths() {
+        let admin = tempfile::tempdir().unwrap();
+        fs::write(admin.path().join("discord-token"), "admin-fixture").unwrap();
+        let mut config: Config = toml::from_str(&valid_config(Path::new(
+            "/run/credentials/auxide.service/discord-token",
+        )))
+        .unwrap();
+        assert_eq!(
+            config
+                .load_token_from(Some(admin.path()))
+                .unwrap()
+                .expose_secret(),
+            "admin-fixture"
+        );
+
+        let custom = admin.path().join("custom");
+        fs::write(&custom, "custom-fixture").unwrap();
+        config.discord.token_file = custom;
+        for directory in [Some(admin.path()), None] {
+            assert_eq!(
+                config.load_token_from(directory).unwrap().expose_secret(),
+                "custom-fixture"
+            );
+        }
     }
 
     #[test]
