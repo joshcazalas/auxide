@@ -1,4 +1,7 @@
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
@@ -30,6 +33,7 @@ struct Origin {
     url: String,
     /// Every range asked for, in order.
     ranges: Arc<Mutex<Vec<(u64, u64)>>>,
+    headers: Arc<Mutex<Vec<String>>>,
 }
 
 /// Serves ranges of `body` over HTTP/1.1, one `replies` entry per request.
@@ -38,6 +42,8 @@ async fn origin(body: Arc<Vec<u8>>, replies: Vec<Reply>) -> Origin {
     let url = format!("http://{}/media", listener.local_addr().unwrap());
     let ranges = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&ranges);
+    let headers = Arc::new(Mutex::new(Vec::new()));
+    let request_heads = Arc::clone(&headers);
 
     tokio::spawn(async move {
         let total = body.len();
@@ -63,6 +69,7 @@ async fn origin(body: Arc<Vec<u8>>, replies: Vec<Reply>) -> Origin {
             let (start, end) = range.split_once('-').unwrap();
             let (start, end): (u64, u64) = (start.parse().unwrap(), end.parse().unwrap());
             recorded.lock().unwrap().push((start, end));
+            request_heads.lock().unwrap().push(head);
 
             let start = usize::try_from(start).unwrap();
             let asked = usize::try_from(end).unwrap().min(total - 1) - start + 1;
@@ -118,18 +125,34 @@ async fn origin(body: Arc<Vec<u8>>, replies: Vec<Reply>) -> Origin {
         }
     });
 
-    Origin { url, ranges }
+    Origin {
+        url,
+        ranges,
+        headers,
+    }
 }
 
 /// Stands in for the source, and fails the test if a stream reaches for it.
 struct UnusedResolver;
 
-struct StaticResolver {
+struct TestResolver {
     url: Url,
+    refreshed: Option<Url>,
+    lookups: AtomicUsize,
+}
+
+impl TestResolver {
+    fn new(url: &str) -> Self {
+        Self {
+            url: Url::parse(url).unwrap(),
+            refreshed: None,
+            lookups: AtomicUsize::new(0),
+        }
+    }
 }
 
 #[async_trait]
-impl SourceResolver for StaticResolver {
+impl SourceResolver for TestResolver {
     async fn search(&self, _query: &str) -> Result<Vec<TrackMetadata>, SourceError> {
         Err(SourceError::Disabled)
     }
@@ -137,10 +160,19 @@ impl SourceResolver for StaticResolver {
         Err(SourceError::Disabled)
     }
     async fn resolve(&self, track: &TrackMetadata) -> Result<ResolvedAudio, SourceError> {
+        let lookup = self.lookups.fetch_add(1, Ordering::Relaxed);
+        let (url, headers) = match (&self.refreshed, lookup) {
+            (None, _) => (&self.url, BTreeMap::new()),
+            (Some(_), 0) => (
+                &self.url,
+                BTreeMap::from([("X-Media".into(), "original".into())]),
+            ),
+            (Some(url), _) => (url, BTreeMap::from([("X-Media".into(), "renewed".into())])),
+        };
         Ok(ResolvedAudio {
             metadata: track.clone(),
-            stream_url: self.url.clone(),
-            headers: BTreeMap::new(),
+            stream_url: url.clone(),
+            headers,
             protocol: Some("https".to_owned()),
             format_id: Some("251".to_owned()),
         })
@@ -154,13 +186,7 @@ impl SourceResolver for StaticResolver {
 }
 
 fn pipeline(url: &str) -> AudioPipeline {
-    AudioPipeline::new(
-        Arc::new(StaticResolver {
-            url: Url::parse(url).unwrap(),
-        }),
-        0.5,
-    )
-    .unwrap()
+    AudioPipeline::new(Arc::new(TestResolver::new(url)), 0.5).unwrap()
 }
 
 #[async_trait]
@@ -233,9 +259,7 @@ async fn refreshed_urls_only_resume_a_matching_format() {
     let body = media(4096);
     let origin = origin(Arc::clone(&body), vec![Reply::Full]).await;
     let mut same = request("https://expired.example.test/media");
-    same.resolver = Arc::new(StaticResolver {
-        url: Url::parse(&origin.url).unwrap(),
-    });
+    same.resolver = Arc::new(TestResolver::new(&origin.url));
     let mut changed = same.clone();
     changed.format_id = Some("140".into());
     let mut unknown = same.clone();
@@ -264,9 +288,7 @@ async fn refresh_preserves_the_known_end_on_a_lengthless_refusal() {
     )
     .await;
     let mut original = request(&server.url);
-    original.resolver = Arc::new(StaticResolver {
-        url: Url::parse(&server.url).unwrap(),
-    });
+    original.resolver = Arc::new(TestResolver::new(&server.url));
     let mut before = original.open(0);
     let mut bytes = Vec::new();
     assert!(before.read_to_end(&mut bytes).await.is_err());
@@ -313,7 +335,11 @@ async fn origin_ignoring_ranges(body: Arc<Vec<u8>>) -> Origin {
             });
         }
     });
-    Origin { url, ranges }
+    Origin {
+        url,
+        ranges,
+        headers: Arc::default(),
+    }
 }
 
 async fn play(request: &ChunkedHttpRequest) -> Vec<u8> {
@@ -760,6 +786,48 @@ fn reads_the_total_length_from_a_content_range_header() {
 fn rejects_header_injection() {
     let headers = BTreeMap::from([("X-Test".to_owned(), "ok\r\nevil: true".to_owned())]);
     assert!(convert_headers(&headers).is_err());
+}
+
+#[tokio::test]
+async fn an_expired_url_resumes_decoding_at_the_first_missing_byte() {
+    let body = Arc::new(include_bytes!("../../../tests/fixtures/tone.webm").to_vec());
+    let last = body.len() as u64 - 1;
+    let control = origin(Arc::clone(&body), vec![Reply::Full]).await;
+    let track = request(&control.url).track;
+    let expected = pipeline(&control.url).probe(&track, 250).await.unwrap();
+    assert!(expected.reached_end && expected.frames >= 10_000);
+
+    // Expire in the middle of the WebM payload. Only the new origin can
+    // serve the tail. Let Songbird decide when and where to resume.
+    let expired = origin(
+        Arc::clone(&body),
+        vec![Reply::Short(2400), Reply::Refuse(403)],
+    )
+    .await;
+    let renewed = origin(body, vec![Reply::Full]).await;
+    let resolver = Arc::new(TestResolver {
+        refreshed: Some(Url::parse(&renewed.url).unwrap()),
+        ..TestResolver::new(&expired.url)
+    });
+    let audio = AudioPipeline::new(resolver.clone(), 0.5).unwrap();
+    assert_eq!(audio.probe(&track, 250).await.unwrap(), expected);
+    assert_eq!(resolver.lookups.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        *expired.ranges.lock().unwrap(),
+        [(0, CHUNK_SPAN - 1), (2400, last)]
+    );
+    assert_eq!(*renewed.ranges.lock().unwrap(), [(2400, last)]);
+    assert!(
+        expired
+            .headers
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|head| head.contains("\r\nx-media: original\r\n"))
+    );
+    let headers = renewed.headers.lock().unwrap();
+    assert!(headers[0].contains("\r\nx-media: renewed\r\n"));
+    assert!(!headers[0].contains("x-media: original"));
 }
 
 #[tokio::test]
