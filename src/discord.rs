@@ -50,8 +50,8 @@ use crate::{
     config::{Config, GuildConfig, MAX_VOLUME_PERCENT},
     observability::{ObservabilityServer, ObservabilityState, start_observability},
     player::{
-        Hold, Placement, PlaybackDirective, PlayerSnapshot, QueueItem, Release, RepeatMode,
-        ShuffleChange, SkipVerdict,
+        Duplicates, Hold, Placement, PlaybackDirective, PlayerSnapshot, QueueItem, Release,
+        RepeatMode, ShuffleChange, SkipVerdict,
     },
     source::{Playlist, SourceResolver, TrackMetadata, YouTubeResolver},
     suggest::Suggestions,
@@ -465,6 +465,7 @@ impl Announcer {
 
 #[derive(Clone, Debug)]
 struct PendingSearch {
+    duplicates: Duplicates,
     placement: Placement,
     created_at: Instant,
     guild_id: u64,
@@ -692,6 +693,26 @@ impl BotRuntime {
                 return;
             }
         };
+        // A direct URL normally gets a public card. Only the requester should
+        // see a duplicate prompt, just like a private search picker.
+        if audience == Audience::Channel && !reply.components.is_empty() {
+            if let Err(error) = command.delete_response(&ctx.http).await {
+                tracing::warn!(%error, "failed to withdraw the public placeholder");
+            }
+            let result = command
+                .create_followup(
+                    &ctx.http,
+                    followup_message(reply.content)
+                        .ephemeral(true)
+                        .components(reply.components),
+                )
+                .await;
+            self.observability.record_interaction(result.is_ok());
+            if let Err(error) = result {
+                tracing::warn!(%error, "failed to send private confirmation");
+            }
+            return;
+        }
         let mut edit = EditInteractionResponse::new()
             .content(reply.content)
             .embeds(reply.embeds)
@@ -878,7 +899,13 @@ impl BotRuntime {
                 if let Some(playlist) = result? {
                     authorization.confirm_voice(ctx, voice_channel_id)?;
                     return self
-                        .enqueue_playlist(&authorization, voice_channel_id, &url, playlist)
+                        .enqueue_playlist(
+                            &authorization,
+                            voice_channel_id,
+                            &url,
+                            playlist,
+                            bool_option(command, "skip-duplicates"),
+                        )
                         .await
                         .map(InteractionReply::from);
                 }
@@ -888,9 +915,14 @@ impl BotRuntime {
             let track = result?;
             authorization.confirm_voice(ctx, voice_channel_id)?;
             return self
-                .enqueue_track(&authorization, voice_channel_id, track, placement)
-                .await
-                .map(InteractionReply::from);
+                .enqueue_track(
+                    &authorization,
+                    voice_channel_id,
+                    track,
+                    placement,
+                    Duplicates::Warn,
+                )
+                .await;
         }
 
         let result = self.resolver.search(query).await;
@@ -899,31 +931,16 @@ impl BotRuntime {
         if tracks.is_empty() {
             bail!("YouTube returned no search results");
         }
-        let search_id = Uuid::new_v4();
         let tracks = tracks.into_iter().take(5).collect::<Vec<_>>();
-        let mut searches = self.pending_searches.lock().await;
-        prune_searches(&mut searches);
-        if searches.len() >= MAX_PENDING_SEARCHES
-            && let Some(oldest) = searches
-                .iter()
-                .min_by_key(|(_, pending)| pending.created_at)
-                .map(|(id, _)| *id)
-        {
-            searches.remove(&oldest);
-        }
-        searches.insert(
-            search_id,
-            PendingSearch {
-                placement,
-                created_at: Instant::now(),
-                guild_id: authorization.guild_id,
-                response_channel_id: authorization.response_channel_id,
+        let search_id = self
+            .save_choice(
+                &authorization,
                 voice_channel_id,
-                user_id: authorization.user_id,
-                tracks: tracks.clone(),
-            },
-        );
-        drop(searches);
+                placement,
+                Duplicates::Warn,
+                tracks.clone(),
+            )
+            .await;
 
         let mut content = String::from("Choose a search result:\n");
         let mut buttons = Vec::with_capacity(tracks.len());
@@ -949,29 +966,97 @@ impl BotRuntime {
         })
     }
 
-    /// Adds a track and describes the result for the whole channel.
-    ///
-    /// Both callers announce the same thing, because a URL played outright and a
-    /// search result chosen from a picker are the same event to everyone else in
-    /// the room.
+    async fn save_choice(
+        &self,
+        authorization: &Authorization,
+        voice_channel_id: u64,
+        placement: Placement,
+        duplicates: Duplicates,
+        tracks: Vec<TrackMetadata>,
+    ) -> Uuid {
+        let search_id = Uuid::new_v4();
+        let mut searches = self.pending_searches.lock().await;
+        prune_searches(&mut searches);
+        if searches.len() >= MAX_PENDING_SEARCHES
+            && let Some(oldest) = searches
+                .iter()
+                .min_by_key(|(_, pending)| pending.created_at)
+                .map(|(id, _)| *id)
+        {
+            searches.remove(&oldest);
+        }
+        searches.insert(
+            search_id,
+            PendingSearch {
+                placement,
+                duplicates,
+                created_at: Instant::now(),
+                guild_id: authorization.guild_id,
+                response_channel_id: authorization.response_channel_id,
+                voice_channel_id,
+                user_id: authorization.user_id,
+                tracks,
+            },
+        );
+        drop(searches);
+
+        search_id
+    }
+
     async fn enqueue_track(
         &self,
         authorization: &Authorization,
         voice_channel_id: u64,
         track: TrackMetadata,
         placement: Placement,
-    ) -> Result<Announcement> {
+        duplicates: Duplicates,
+    ) -> Result<InteractionReply> {
         let item = QueueItem::new(
             track.clone(),
             authorization.user_id,
             authorization.response_channel_id,
         );
         let queue_id = item.queue_id;
-        let transition = authorization
+        let result = authorization
             .session
             .player
-            .enqueue_at(item, voice_channel_id, placement)
-            .await?;
+            .enqueue_checked(item, voice_channel_id, placement, duplicates)
+            .await;
+        if let Err(crate::player::PlayerError::Duplicate {
+            position,
+            requester,
+            playback,
+            channel,
+        }) = result
+        {
+            let location = match (position, channel) {
+                (0, None) => "first in the parked queue".to_owned(),
+                (0, Some(_)) => "the current track".to_owned(),
+                _ => format!("waiting at #{position}"),
+            };
+            let title = single_line(&track.title, 120);
+            let id = self
+                .save_choice(
+                    authorization,
+                    voice_channel_id,
+                    placement,
+                    Duplicates::Confirm(playback, channel),
+                    vec![track],
+                )
+                .await;
+            let mut prompt = InteractionReply::message(format!(
+                "**{title}** is already {location}, requested by {}.",
+                mention(requester)
+            ));
+            prompt.components.push(CreateActionRow::Buttons(vec![
+                CreateButton::new(format!("auxide:select:{id}:0")).label("Queue anyway"),
+                CreateButton::new(format!("auxide:select:{id}:1"))
+                    .label("Cancel")
+                    .style(serenity::all::ButtonStyle::Secondary),
+            ]));
+            return Ok(prompt);
+        }
+        let transition = result?;
         let position = transition
             .snapshot
             .pending
@@ -983,13 +1068,13 @@ impl BotRuntime {
         } else {
             "Now playing"
         };
-        Ok(Announcement::card(track_embed(
+        Ok(InteractionReply::from(Announcement::card(track_embed(
             heading,
             &track,
             authorization.user_id,
             position,
             None,
-        )))
+        ))))
     }
 
     /// Lists what has already played, or queues one of them again.
@@ -1025,9 +1110,9 @@ impl BotRuntime {
                     voice_channel_id,
                     item.track.clone(),
                     Placement::Back,
+                    Duplicates::Allow,
                 )
-                .await
-                .map(InteractionReply::from);
+                .await;
         }
 
         let page = integer_option(command, "page")
@@ -1086,12 +1171,10 @@ impl BotRuntime {
         // link is checked against what the source will accept before any of
         // them can become a subprocess argument later.
         let offered = export.tracks.len();
-        let mut tracks = Vec::with_capacity(offered.min(self.config.playback.max_queue_length));
-        for track in export
-            .tracks
-            .into_iter()
-            .take(self.config.playback.max_queue_length)
-        {
+        // The file size is already bounded. Let the player apply capacity
+        // after filtering repeats so later distinct tracks can still fit.
+        let mut tracks = Vec::with_capacity(offered);
+        for track in export.tracks {
             self.resolver.accepts(&track.canonical_url)?;
             tracks.push(QueueItem::new(
                 track,
@@ -1107,7 +1190,11 @@ impl BotRuntime {
         let bulk = authorization
             .session
             .player
-            .enqueue_all(tracks, voice_channel_id)
+            .enqueue_batch(
+                tracks,
+                voice_channel_id,
+                bool_option(command, "skip-duplicates"),
+            )
             .await?;
         // Say what was left behind, the way a playlist already does. A file
         // holding more than the queue has room for was accepted silently, and
@@ -1118,7 +1205,10 @@ impl BotRuntime {
             mention(authorization.user_id),
             bulk.accepted
         );
-        let refused = offered - bulk.accepted;
+        if let Some(summary) = duplicate_summary(&bulk) {
+            let _ = write!(reply, " {summary}.");
+        }
+        let refused = offered - bulk.accepted - bulk.skipped_duplicates;
         if refused > 0 {
             let _ = write!(
                 reply,
@@ -1136,6 +1226,7 @@ impl BotRuntime {
         voice_channel_id: u64,
         url: &Url,
         playlist: Playlist,
+        skip_duplicates: bool,
     ) -> Result<Announcement> {
         if playlist.tracks.is_empty() {
             bail!("that playlist has nothing Auxide can play");
@@ -1156,7 +1247,7 @@ impl BotRuntime {
         let bulk = authorization
             .session
             .player
-            .enqueue_all(items, voice_channel_id)
+            .enqueue_batch(items, voice_channel_id, skip_duplicates)
             .await?;
 
         let title = playlist
@@ -1164,7 +1255,11 @@ impl BotRuntime {
             .as_deref()
             .map_or_else(|| "a playlist".to_owned(), |title| single_line(title, 150));
         let mut embed = CreateEmbed::new()
-            .author(CreateEmbedAuthor::new("Added to the queue"))
+            .author(CreateEmbedAuthor::new(if bulk.accepted == 0 {
+                "No new tracks"
+            } else {
+                "Added to the queue"
+            }))
             .title(single_line(&title, EMBED_TITLE_CHARS))
             .url(url.as_str())
             .colour(EMBED_COLOUR)
@@ -1174,6 +1269,9 @@ impl BotRuntime {
         // Say what was left behind rather than quietly dropping it. Entries can
         // go missing twice over: unplayable ones never became tracks, and the
         // queue may not have had room for the ones that did.
+        if let Some(summary) = duplicate_summary(&bulk) {
+            embed = embed.field("Duplicates", summary, true);
+        }
         let dropped = listed.saturating_sub(played) + bulk.refused;
         if dropped > 0 {
             embed = embed.footer(CreateEmbedFooter::new(format!(
@@ -1625,9 +1723,8 @@ impl BotRuntime {
         let mut searches = self.pending_searches.lock().await;
         prune_searches(&mut searches);
         let pending = searches
-            .remove(&search_id)
-            .context("this search has expired or was already used")?;
-        drop(searches);
+            .get(&search_id)
+            .context("this choice has expired or was already used")?;
 
         if pending.guild_id != authorization.guild_id
             || pending.response_channel_id != authorization.response_channel_id
@@ -1638,20 +1735,37 @@ impl BotRuntime {
         if authorization.voice_channel_id != Some(pending.voice_channel_id) {
             bail!("return to the voice channel where the search was requested");
         }
+        let pending = searches
+            .remove(&search_id)
+            .context("this choice has expired")?;
+        drop(searches);
+        if matches!(pending.duplicates, Duplicates::Confirm(..)) && index == 1 {
+            return Ok(InteractionReply::message(
+                "Cancelled. The queue is unchanged.",
+            ));
+        }
         let track = pending
             .tracks
             .get(index)
             .cloned()
             .context("the selected result does not exist")?;
         let title = single_line(&track.title, 150);
-        let announcement = self
+        let reply = self
             .enqueue_track(
                 &authorization,
                 pending.voice_channel_id,
                 track,
                 pending.placement,
+                pending.duplicates,
             )
             .await?;
+        if !reply.components.is_empty() {
+            return Ok(reply);
+        }
+        let announcement = Announcement {
+            content: reply.content,
+            embeds: reply.embeds,
+        };
         Ok(
             InteractionReply::message(format!("Sent **{title}** to the queue."))
                 .announcing(announcement),
@@ -1693,6 +1807,22 @@ fn mode_option(command: &CommandInteraction) -> Option<&str> {
 fn member_roles(member: Option<&serenity::model::guild::Member>) -> Result<Vec<u64>> {
     let member = member.context("Discord did not supply server membership for this request")?;
     Ok(member.roles.iter().map(|role| role.get()).collect())
+}
+
+fn duplicate_summary(bulk: &crate::player::BulkEnqueue) -> Option<String> {
+    if bulk.skipped_duplicates > 0 {
+        Some(format!("Skipped {} duplicate(s)", bulk.skipped_duplicates))
+    } else if bulk.duplicates > 0 {
+        Some(format!("Found {} duplicate(s)", bulk.duplicates))
+    } else {
+        None
+    }
+}
+
+fn bool_option(command: &CommandInteraction, name: &str) -> bool {
+    command.data.options.iter().any(|option| {
+        option.name == name && matches!(option.value, CommandDataOptionValue::Boolean(true))
+    })
 }
 
 fn integer_option(command: &CommandInteraction, name: &str) -> Option<u64> {

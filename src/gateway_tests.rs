@@ -368,3 +368,51 @@ async fn leaving_during_a_lookup_does_not_start_playback_in_the_old_room() {
     assert_eq!(voice.actions(), Vec::<VoiceAction>::new());
     cancel.cancel();
 }
+
+#[tokio::test]
+async fn duplicate_requests_get_a_private_single_use_confirmation() {
+    let (fake, cancel, _token) = start(FakeVoice::new()).await;
+    let query = || vec![string_option("query", "https://youtu.be/aaa")];
+    command_reply(&fake, "play", query()).await;
+    let start = fake.requests().len();
+    fake.dispatch("INTERACTION_CREATE", fake.command("play-next", query()));
+    fake.settle(start + 3).await.unwrap();
+    let responses = fake.requests_since(start);
+    assert!(responses.iter().any(|request| request.method == "DELETE"));
+    let prompt = &responses
+        .iter()
+        .find(|request| request.is_ephemeral())
+        .unwrap()
+        .body;
+    assert!(
+        prompt["content"]
+            .as_str()
+            .unwrap()
+            .contains("current track")
+    );
+    let buttons = &prompt["components"][0]["components"];
+    assert_eq!(buttons[1]["label"], "Cancel");
+    let id = buttons[0]["custom_id"].as_str().unwrap();
+    let start = fake.requests().len();
+    fake.dispatch("INTERACTION_CREATE", fake.button(id));
+    fake.settle(start + 2).await.unwrap();
+    let feedback = fake.requests_since(start);
+    assert_eq!(feedback[0].callback_type(), Some(7));
+    assert_eq!(feedback[1].body["embeds"][0]["title"], "A Resolved Track");
+    let start = fake.requests().len();
+    let mut repeat = fake.button(id);
+    repeat["id"] = "912".into();
+    repeat["token"] = "repeat".into();
+    fake.dispatch("INTERACTION_CREATE", repeat);
+    fake.settle(start + 1).await.unwrap();
+    assert!(
+        fake.requests_since(start)[0].body["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("already used")
+    );
+    let queue = command_reply(&fake, "queue", vec![]).await;
+    let text = queue["embeds"][0]["description"].as_str().unwrap();
+    assert_eq!(text.matches("A Resolved Track").count(), 2);
+    cancel.cancel();
+}
