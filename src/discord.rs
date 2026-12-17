@@ -977,6 +977,7 @@ impl BotRuntime {
             &track,
             authorization.user_id,
             position,
+            None,
         )))
     }
 
@@ -1235,15 +1236,33 @@ impl BotRuntime {
 
     async fn now_playing(&self, authorization: Authorization) -> Result<InteractionReply> {
         let snapshot = authorization.session.player.snapshot().await?;
-        let heading = playback_heading(snapshot.paused());
-        let Some(item) = snapshot.current else {
+        let Some(item) = &snapshot.current else {
             return Ok(InteractionReply::message("Nothing is playing."));
+        };
+        let session = &authorization.session;
+        let (heading, elapsed) = if snapshot.voice_channel_id.is_none() {
+            ("Queue parked", None)
+        } else {
+            let position = time::timeout(
+                Duration::from_millis(500),
+                session.voice.position(snapshot.playback_id),
+            )
+            .await
+            .ok()
+            .flatten();
+            if session.player.playback_target().0 != Some(snapshot.playback_id) {
+                return Ok(InteractionReply::message(
+                    "The track changed. Run `/now-playing` again.",
+                ));
+            }
+            (playback_heading(snapshot.paused()), position)
         };
         Ok(InteractionReply::from(Announcement::card(track_embed(
             heading,
             &item.track,
             item.requested_by,
             None,
+            elapsed,
         ))))
     }
 
@@ -1731,13 +1750,23 @@ fn track_embed(
     track: &TrackMetadata,
     requested_by: u64,
     position: Option<usize>,
+    elapsed: Option<Duration>,
 ) -> CreateEmbed {
     let mut embed = CreateEmbed::new()
         .author(CreateEmbedAuthor::new(heading))
         .title(single_line(&track.title, EMBED_TITLE_CHARS))
         .url(track.canonical_url.as_str())
-        .colour(EMBED_COLOUR)
-        .field("Duration", format_duration(track.duration), true);
+        .colour(EMBED_COLOUR);
+    let total = format_duration(track.duration);
+    embed = if let Some(elapsed) = elapsed {
+        embed.field(
+            "Progress",
+            format!("{} / {total}", format_duration(elapsed.min(track.duration))),
+            true,
+        )
+    } else {
+        embed.field("Duration", total, true)
+    };
     if let Some(position) = position {
         embed = embed.field("Position", position.to_string(), true);
     }
@@ -2296,7 +2325,13 @@ mod tests {
 
     #[test]
     fn a_track_card_carries_the_metadata_and_bounds_it() {
-        let embed = track_embed("Added to the queue", &track(&"y".repeat(400)), 7, Some(3));
+        let embed = track_embed(
+            "Added to the queue",
+            &track(&"y".repeat(400)),
+            7,
+            Some(3),
+            None,
+        );
         let json = serde_json::to_value(&embed).unwrap();
         assert_eq!(json["author"]["name"], "Added to the queue");
         assert_eq!(json["url"], "https://www.youtube.com/watch?v=id");
@@ -2313,7 +2348,7 @@ mod tests {
 
     #[test]
     fn a_playing_track_has_no_position_to_wait_in() {
-        let embed = track_embed("Now playing", &track("Playing"), 7, None);
+        let embed = track_embed("Now playing", &track("Playing"), 7, None, None);
         let json = serde_json::to_value(&embed).unwrap();
         let names: Vec<_> = json["fields"]
             .as_array()

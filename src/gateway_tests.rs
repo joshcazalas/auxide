@@ -152,6 +152,61 @@ async fn deferral_for(
     deferral
 }
 
+/// Run successive interactions without sharing a token or racing their edits.
+async fn command_reply(
+    fake: &FakeDiscord,
+    name: &str,
+    options: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let started = fake.requests().len();
+    let mut interaction = fake.command(name, options);
+    interaction["id"] = (500 + started).to_string().into();
+    interaction["token"] = format!("test-token-{started}").into();
+    fake.dispatch("INTERACTION_CREATE", interaction);
+    fake.settle(started + 2).await.unwrap();
+    fake.requests_since(started)
+        .into_iter()
+        .find(|r| r.method == "PATCH")
+        .expect("command reply")
+        .body
+}
+
+#[tokio::test]
+async fn now_playing_reads_the_active_attempt_even_when_paused() {
+    let voice = FakeVoice::new();
+    let (fake, cancellation, _token) = start(voice.clone()).await;
+    command_reply(
+        &fake,
+        "play",
+        vec![string_option("query", "https://youtu.be/aaa")],
+    )
+    .await;
+    time::timeout(Duration::from_secs(5), voice.settle(2))
+        .await
+        .unwrap();
+    voice.set_position(Duration::from_secs(92));
+    for heading in ["Now playing", "Paused"] {
+        if heading == "Paused" {
+            command_reply(&fake, "pause", vec![]).await;
+        }
+        let reply = command_reply(&fake, "now-playing", vec![]).await;
+        let embed = &reply["embeds"][0];
+        assert_eq!(embed["author"]["name"], heading);
+        assert_eq!(embed["fields"][0]["value"], "1:32 / 3:30");
+    }
+    command_reply(&fake, "leave", vec![]).await;
+    let parked = command_reply(&fake, "now-playing", vec![]).await;
+    assert_eq!(parked["embeds"][0]["author"]["name"], "Queue parked");
+    assert_eq!(parked["embeds"][0]["fields"][0]["name"], "Duration");
+    command_reply(&fake, "join", vec![]).await;
+    time::timeout(Duration::from_secs(5), voice.settle(6))
+        .await
+        .unwrap();
+    let restarted = command_reply(&fake, "now-playing", vec![]).await;
+    assert_eq!(restarted["embeds"][0]["fields"][0]["value"], "0:00 / 3:30");
+    cancellation.cancel();
+}
+
 #[tokio::test]
 async fn a_url_answers_the_room() {
     let voice = FakeVoice::new();
