@@ -2442,7 +2442,7 @@ async fn playback_worker(
                             guild_id,
                             transition.snapshot.text_channel_id,
                             Announcement::text(format!(
-                                "Nothing has been queued for {}, so I have left the voice channel.",
+                                "Playback has been idle for {} (paused, empty room, or nothing queued), so I have left the voice channel.",
                                 announcer.idle_hold()
                             )),
                         )
