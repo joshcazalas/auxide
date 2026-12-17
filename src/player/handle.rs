@@ -10,6 +10,7 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
+use uuid::Uuid;
 
 use super::{
     BulkEnqueue, ClearOutcome, Departure, Duplicates, GuildPlayer, Hold, Placement, PlaybackId,
@@ -20,6 +21,7 @@ use super::{
 #[derive(Clone, Debug)]
 pub struct GuildPlayerHandle {
     target: watch::Receiver<(Option<PlaybackId>, Option<u64>)>,
+    queue_session: watch::Receiver<Uuid>,
     guild_id: u64,
     commands: mpsc::Sender<PlayerCommand>,
 }
@@ -28,6 +30,12 @@ impl GuildPlayerHandle {
     #[must_use]
     pub const fn guild_id(&self) -> u64 {
         self.guild_id
+    }
+
+    /// Capture before resolving a request. The actor checks it atomically
+    /// with enqueue, even if a replacement queue is already playing.
+    pub(crate) fn queue_session(&self) -> Uuid {
+        *self.queue_session.borrow()
     }
 
     /// Adds one item to the bounded guild queue.
@@ -41,8 +49,13 @@ impl GuildPlayerHandle {
         item: QueueItem,
         voice_channel_id: u64,
     ) -> Result<PlayerTransition, PlayerError> {
-        self.enqueue_checked(item, voice_channel_id, Placement::Back, Duplicates::Allow)
-            .await
+        self.enqueue_checked(
+            item,
+            voice_channel_id,
+            Placement::Back(self.queue_session()),
+            Duplicates::Allow,
+        )
+        .await
     }
 
     pub(crate) async fn enqueue_checked(
@@ -78,7 +91,8 @@ impl GuildPlayerHandle {
         items: Vec<QueueItem>,
         voice_channel_id: u64,
     ) -> Result<BulkEnqueue, PlayerError> {
-        self.enqueue_batch(items, voice_channel_id, false).await
+        self.enqueue_batch(items, voice_channel_id, false, self.queue_session())
+            .await
     }
 
     pub(crate) async fn enqueue_batch(
@@ -86,8 +100,10 @@ impl GuildPlayerHandle {
         items: Vec<QueueItem>,
         voice_channel_id: u64,
         skip_duplicates: bool,
+        queue_session: Uuid,
     ) -> Result<BulkEnqueue, PlayerError> {
         self.request(|reply| PlayerCommand::EnqueueAll {
+            queue_session,
             items,
             skip_duplicates,
             voice_channel_id,
@@ -492,8 +508,10 @@ pub fn spawn_guild_player(
     let (commands, receiver) = mpsc::channel(mailbox_capacity);
     let (transitions, transition_receiver) = mpsc::channel(mailbox_capacity);
     let (target, target_rx) = watch::channel((None, None));
+    let (queue_session, session_rx) = watch::channel(Uuid::new_v4());
     let actor = GuildPlayer {
         target,
+        queue_session,
         max_tracks,
         // Even an empty queue can have an outstanding search picker. A
         // replacement guild session must never accept the previous one's choice.
@@ -523,6 +541,7 @@ pub fn spawn_guild_player(
             guild_id,
             commands,
             target: target_rx,
+            queue_session: session_rx,
         },
         transition_receiver,
         task,
@@ -582,6 +601,7 @@ pub(super) enum PlayerCommand {
         reply: oneshot::Sender<Result<RemoveOutcome, PlayerError>>,
     },
     EnqueueAll {
+        queue_session: Uuid,
         skip_duplicates: bool,
         items: Vec<QueueItem>,
         voice_channel_id: u64,
