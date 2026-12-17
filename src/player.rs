@@ -906,10 +906,21 @@ impl GuildPlayer {
             }
             return self.park().expect("the channel was checked above");
         }
+        // Unlike a requested pause, abandonment is a property of the
+        // room. Automatic advancement must respect its original deadline.
+        let abandoned = self
+            .idle_deadline
+            .filter(|_| self.hold == Some(Hold::Abandoned));
         let finished = self.current.take();
         let directive = self
             .advance(finished, reason)
             .map_or(PlaybackDirective::Stop, PlaybackDirective::Play);
+        if let Some(deadline) = abandoned
+            && self.current.is_some()
+        {
+            self.hold = Some(Hold::Abandoned);
+            self.idle_deadline = Some(deadline);
+        }
         if self.current.is_none()
             && matches!(reason, Departure::PreparationFailed { connected: false })
         {

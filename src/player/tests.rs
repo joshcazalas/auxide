@@ -1171,6 +1171,25 @@ async fn queueing_beside_a_held_track_leaves_it_held() {
 }
 
 #[tokio::test]
+async fn a_preparation_failure_cannot_resume_an_empty_room() {
+    let (player, _effects, _actor) = spawn_guild_player(7, 8, 16, 1, Duration::from_secs(30), 50);
+    player.join(10).await.unwrap();
+    player
+        .enqueue_all(vec![item(1), item(2)], 10)
+        .await
+        .unwrap();
+    player.hold(Hold::Abandoned).await.unwrap();
+    let next = player
+        .preparation_failed(playing(&player), false, true)
+        .await
+        .unwrap();
+    assert_eq!(next.snapshot.current, Some(item(2)));
+    assert_eq!(next.snapshot.hold, Some(Hold::Abandoned));
+    let back = player.release(Release::OnlyAbandoned).await.unwrap();
+    assert_eq!(back.directive, PlaybackDirective::Resume);
+}
+
+#[tokio::test]
 async fn a_hold_belongs_to_the_track_it_was_placed_on() {
     let (player, _transitions, task) = spawn_guild_player(7, 3, 8, 1, Duration::from_secs(30), 50);
     player.enqueue(item(1), 10).await.unwrap();
