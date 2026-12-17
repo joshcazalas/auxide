@@ -267,6 +267,19 @@ class ReleaseHelpers(unittest.TestCase):
         self.stage(success=False)
         self.assertEqual(self.calls("gh"), [])
 
+    def test_valid_bundle_for_another_tag_or_commit_never_calls_github(self):
+        self.build()
+        self.run_command(["bash", STAGE_SCRIPT, "v0.2.0", str(self.bundle)], success=False)
+        self.env["GITHUB_SHA"] = "a" * 40
+        self.stage(success=False)
+        self.assertEqual(self.calls("gh"), [])
+
+    def test_unhashed_upload_never_calls_github(self):
+        self.build()
+        (self.bundle / "extra asset").write_text("not in the checksums")
+        self.stage(success=False)
+        self.assertEqual(self.calls("gh"), [])
+
     def test_new_release_is_created_as_draft_with_exact_commit_and_assets(self):
         self.build()
         self.stage()

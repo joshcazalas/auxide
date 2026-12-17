@@ -21,19 +21,29 @@ if [[ ! -f "${artifact_directory}/SHA256SUMS" ]]; then
 fi
 
 echo "==> Verifying the release bundle before publication"
+# Hash the exact files that will be uploaded. Checking only the entries in
+# SHA256SUMS would allow additional files to bypass verification.
+mapfile -d '' names < <(
+  find "${artifact_directory}" -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\0' | LC_ALL=C sort -z
+)
 (
   cd "${artifact_directory}"
-  sha256sum --check SHA256SUMS
+  if [[ ! -f manifest.json || -L manifest.json || -L SHA256SUMS ]] ||
+    ! sha256sum -- "${names[@]}" | cmp -s - SHA256SUMS; then
+    echo "Release assets do not match SHA256SUMS." >&2
+    exit 1
+  fi
+  if ! jq -e --arg tag "${release_tag}" --arg sha "${GITHUB_SHA}" \
+    '.release == $tag and .source.commit == $sha' manifest.json >/dev/null; then
+    echo "Release manifest does not match the requested tag and commit." >&2
+    exit 1
+  fi
 )
 
-mapfile -d '' assets < <(
-  find "${artifact_directory}" -maxdepth 1 -type f -print0 | sort -z
-)
-
-if [[ ${#assets[@]} -eq 0 ]]; then
-  echo "No release artifacts found in ${artifact_directory}" >&2
-  exit 1
-fi
+assets=("${artifact_directory}/SHA256SUMS")
+for name in "${names[@]}"; do
+  assets+=("${artifact_directory}/${name}")
+done
 
 # Re-running just the failed job can reuse an old plan after a newer release.
 latest="$(gh release view --json tagName --jq .tagName)"
