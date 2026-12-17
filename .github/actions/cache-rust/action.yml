@@ -26,9 +26,8 @@ runs:
         # Query the compiler/metadata inside Nix, not the runner's Rust install.
         cmd-format: nix develop --command {0}
         cache-bin: false
-        # PR caches speed up subsequent pushes to that PR. A manual CI run on
-        # main seeds a base cache all PRs can read, without adding post-merge
-        # Rust checks to Release. Forks only read to limit quota consumption.
+        # PR caches speed up subsequent pushes to that PR. Manual CI and release
+        # checks on main seed a cache all PRs can read. Forks only read it.
         save-if: >-
           ${{ github.ref == 'refs/heads/main' ||
               (github.event_name == 'pull_request' &&
