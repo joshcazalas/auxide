@@ -1,3 +1,4 @@
+mod fair;
 mod handle;
 
 use handle::PlayerCommand;
@@ -76,6 +77,7 @@ pub struct PlayerSnapshot {
     /// Distinct from the one-shot reorder, which rearranges what is waiting
     /// once and leaves anything queued afterwards to land in order behind it.
     pub shuffle: bool,
+    pub fair: bool,
 
     /// Playback level as whole percent of the source's own.
     ///
@@ -333,6 +335,7 @@ struct GuildPlayer {
     history: VecDeque<QueueItem>,
     repeat: RepeatMode,
     shuffle: bool,
+    fair: bool,
     volume_percent: u16,
     idle_deadline: Option<Instant>,
     idle_timeout: Duration,
@@ -519,6 +522,13 @@ impl GuildPlayer {
                 }
                 let _ = reply.send(result);
             }
+            PlayerCommand::SetFair {
+                enabled,
+                channel,
+                reply,
+            } => {
+                let _ = reply.send(self.set_fair(enabled, channel));
+            }
             PlayerCommand::Shuffle { change, reply } => {
                 let _ = reply.send(self.change_shuffle(change));
             }
@@ -602,6 +612,7 @@ impl GuildPlayer {
         }
         self.check_voice_channel(voice_channel_id)?;
         if let Placement::Next(expected) = placement {
+            self.require_manual_order()?;
             if self.current.as_ref().map(|_| self.playback_id) != expected {
                 return Err(PlayerError::TrackChanged);
             }
@@ -648,6 +659,7 @@ impl GuildPlayer {
             Placement::Next(_) => self.pending.push_front(item),
             Placement::Back => self.pending.push_back(item),
         }
+        self.rotate_requesters();
         // A parked queue resumes its original track before any new requests.
         if self.voice_channel_id.is_none()
             && let Some(current) = self.current.clone()
@@ -686,7 +698,10 @@ impl GuildPlayer {
             !duplicate || !skip_duplicates
         });
         let skipped_duplicates = offered - items.len();
-        items.truncate(room);
+        // In fair mode a single large request should not claim the last
+        // available place. A single song can always use it.
+        let reserve = self.fair && self.max_tracks > 1 && items.len() > 1;
+        items.truncate(room - usize::from(reserve));
         let accepted = items.len();
         let duration = items.iter().fold(Duration::ZERO, |total, item| {
             total.saturating_add(item.track.duration)
@@ -700,6 +715,7 @@ impl GuildPlayer {
                 self.text_channel_id = Some(last.response_channel_id);
             }
             self.pending.extend(items);
+            self.rotate_requesters();
             directive
         } else {
             PlaybackDirective::None
@@ -844,6 +860,7 @@ impl GuildPlayer {
         self.votes.clear();
         self.repeat = RepeatMode::Off;
         self.shuffle = false;
+        self.fair = false;
     }
 
     fn waiting_index(&self, position: usize) -> Result<usize, PlayerError> {
@@ -857,6 +874,7 @@ impl GuildPlayer {
     }
 
     fn move_track(&mut self, from: usize, to: usize) -> Result<PlayerSnapshot, PlayerError> {
+        self.require_manual_order()?;
         // Validate both endpoints against the same queue before changing either.
         let from = self.waiting_index(from)?;
         let to = self.waiting_index(to)?;
@@ -877,6 +895,7 @@ impl GuildPlayer {
             .pending
             .remove(index)
             .expect("the index was just bounds-checked");
+        self.rotate_requesters();
         Ok(RemoveOutcome {
             removed,
             transition: self.transition(PlaybackDirective::None),
@@ -916,6 +935,7 @@ impl GuildPlayer {
         // knowing how long the queue is.
         let last = to.max(from).min(self.pending.len());
         let removed = self.pending.drain(first..last).collect();
+        self.rotate_requesters();
         Ok(RemovedTracks {
             removed,
             transition: self.transition(PlaybackDirective::None),
@@ -937,6 +957,7 @@ impl GuildPlayer {
             }
         }
         self.pending = kept;
+        self.rotate_requesters();
         RemovedTracks {
             removed,
             transition: self.transition(PlaybackDirective::None),
@@ -1077,6 +1098,7 @@ impl GuildPlayer {
                 && let Some(next) = self.current.replace(previous)
             {
                 self.pending.push_front(next);
+                self.rotate_requesters();
             }
             return self.park().expect("the channel was checked above");
         }
@@ -1152,6 +1174,7 @@ impl GuildPlayer {
         } else {
             self.pending.pop_front()
         };
+        self.rotate_requesters();
         self.idle_deadline = if self.current.is_some() {
             None
         } else {
@@ -1188,7 +1211,10 @@ impl GuildPlayer {
     }
 
     /// Applies a shuffle request, and reports whether the mode ended up on.
-    fn change_shuffle(&mut self, change: ShuffleChange) -> PlayerTransition {
+    fn change_shuffle(&mut self, change: ShuffleChange) -> Result<PlayerTransition, PlayerError> {
+        if change != ShuffleChange::Disable {
+            self.require_manual_order()?;
+        }
         match change {
             ShuffleChange::Enable => self.shuffle = true,
             ShuffleChange::Disable => self.shuffle = false,
@@ -1197,7 +1223,7 @@ impl GuildPlayer {
             // and leaves how the next track gets chosen alone.
             ShuffleChange::Reorder => self.pending.make_contiguous().shuffle(&mut self.random),
         }
-        self.transition(PlaybackDirective::None)
+        Ok(self.transition(PlaybackDirective::None))
     }
 
     fn transition(&self, directive: PlaybackDirective) -> PlayerTransition {
@@ -1232,6 +1258,7 @@ impl GuildPlayer {
             hold: self.hold,
             repeat: self.repeat,
             shuffle: self.shuffle,
+            fair: self.fair,
             volume_percent: self.volume_percent,
         }
     }
@@ -1284,6 +1311,10 @@ pub enum PlayerError {
     TrackChanged,
     #[error("turn off shuffle and repeat-single before using /play-next")]
     OrderConflict,
+    #[error("turn off fair queueing with /fairqueue mode:off before changing the order")]
+    FairOrder,
+    #[error("turn off shuffle before enabling fair queueing")]
+    ShuffleActive,
 }
 
 #[cfg(test)]

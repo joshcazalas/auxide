@@ -1590,3 +1590,140 @@ async fn schedules_never_follow_a_move_leave_or_new_session() {
     player.track_finished(playing(&player)).await.unwrap();
     assert_eq!(player.snapshot().await.unwrap().current, Some(item(4)));
 }
+
+fn request(id: u128, requested_by: u64) -> QueueItem {
+    QueueItem {
+        requested_by,
+        ..item(id)
+    }
+}
+
+#[tokio::test]
+async fn fair_queue_gives_late_arrivals_a_turn_and_keeps_numbered_removals_consistent() {
+    let (player, _effects, _actor) = spawn_guild_player(7, 20, 16, 1, Duration::from_secs(30), 50);
+    player
+        .enqueue_all(vec![item(1), item(2), item(3)], 10)
+        .await
+        .unwrap();
+    player
+        .enqueue_all(vec![request(4, 7), request(5, 7)], 10)
+        .await
+        .unwrap();
+    let fifo = player.snapshot().await.unwrap();
+    assert!(!fifo.fair);
+    assert_eq!(
+        fifo.pending,
+        [item(2), item(3), request(4, 7), request(5, 7)]
+    );
+    player.set_fair(true, 10).await.unwrap();
+    let queued = player.enqueue(request(6, 8), 10).await.unwrap().snapshot;
+    assert_eq!(queued.current, Some(item(1)));
+    assert_eq!(
+        queued.pending,
+        [
+            request(4, 7),
+            request(6, 8),
+            item(2),
+            request(5, 7),
+            item(3)
+        ]
+    );
+    let next = player
+        .track_finished(playing(&player))
+        .await
+        .unwrap()
+        .snapshot;
+    assert_eq!(next.current, Some(request(4, 7)));
+    assert_eq!(
+        next.pending,
+        [request(6, 8), item(2), request(5, 7), item(3)]
+    );
+    assert_eq!(player.remove(2).await.unwrap().removed, item(2));
+    assert_eq!(
+        player.remove_requester(8).await.unwrap().removed,
+        [request(6, 8)]
+    );
+    let remaining = player.snapshot().await.unwrap();
+    assert_eq!(remaining.pending, [item(3), request(5, 7)]);
+    player.set_fair(false, 10).await.unwrap();
+    let fifo = player.enqueue(request(9, 9), 10).await.unwrap().snapshot;
+    assert_eq!(fifo.pending, [item(3), request(5, 7), request(9, 9)]);
+}
+
+#[tokio::test]
+async fn multi_track_requests_in_fair_mode_leave_room_for_a_single_pick() {
+    let (player, _effects, _actor) = spawn_guild_player(7, 4, 8, 1, Duration::from_secs(30), 50);
+    player.join(10).await.unwrap();
+    player.set_fair(true, 10).await.unwrap();
+    let batch = player
+        .enqueue_batch(vec![item(1), item(1), item(2), item(3), item(4)], 10, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        (batch.accepted, batch.skipped_duplicates, batch.refused),
+        (3, 1, 1)
+    );
+    assert_eq!(batch.transition.snapshot.pending, [item(2), item(3)]);
+    let extra = player
+        .enqueue_all(vec![item(5), item(6)], 10)
+        .await
+        .unwrap();
+    assert_eq!((extra.accepted, extra.refused), (0, 2));
+    let full = player.enqueue(request(7, 7), 10).await.unwrap().snapshot;
+    assert_eq!(full.pending, [request(7, 7), item(2), item(3)]);
+    player.set_fair(false, 10).await.unwrap();
+    player.set_fair(true, 10).await.unwrap();
+    assert_eq!(
+        player.enqueue(item(8), 10).await,
+        Err(PlayerError::QueueFull { max_tracks: 4 })
+    );
+    assert_eq!(player.snapshot().await.unwrap(), full);
+}
+
+#[tokio::test]
+async fn fair_mode_enforces_one_order_and_resets_at_the_end_of_the_session() {
+    let (player, _effects, _actor) = spawn_guild_player(7, 12, 16, 1, Duration::from_secs(30), 50);
+    player
+        .enqueue_all(vec![item(1), item(2), request(3, 7), request(4, 7)], 10)
+        .await
+        .unwrap();
+    player.shuffle(ShuffleChange::Enable).await.unwrap();
+    assert_eq!(
+        player.set_fair(true, 10).await,
+        Err(PlayerError::ShuffleActive)
+    );
+    player.shuffle(ShuffleChange::Disable).await.unwrap();
+    assert_eq!(
+        player.set_fair(true, 11).await,
+        Err(PlayerError::NotConnected)
+    );
+    player.set_fair(true, 10).await.unwrap();
+    for change in [
+        ShuffleChange::Reorder,
+        ShuffleChange::Toggle,
+        ShuffleChange::Enable,
+    ] {
+        assert_eq!(player.shuffle(change).await, Err(PlayerError::FairOrder));
+    }
+    assert_eq!(player.move_track(1, 2).await, Err(PlayerError::FairOrder));
+    let placement = Placement::Next(Some(playing(&player)));
+    assert_eq!(
+        player
+            .enqueue_checked(item(5), 10, placement, Duplicates::Warn)
+            .await,
+        Err(PlayerError::FairOrder)
+    );
+    player.set_repeat(RepeatMode::Single).await.unwrap();
+    let repeated = player
+        .track_finished(playing(&player))
+        .await
+        .unwrap()
+        .snapshot;
+    assert_eq!(repeated.current, Some(item(1)));
+    player.set_repeat(RepeatMode::All).await.unwrap();
+    let next = player.skip().await.unwrap().transition.snapshot;
+    assert_eq!(next.current, Some(request(3, 7)));
+    assert_eq!(next.pending, [item(2), request(4, 7), item(1)]);
+    assert!(!player.stop().await.unwrap().snapshot.fair);
+    assert!(!player.enqueue(item(10), 10).await.unwrap().snapshot.fair);
+}

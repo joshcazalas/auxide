@@ -55,8 +55,8 @@ fn audience_for(command: &str, argument: Option<&str>) -> Audience {
         // Everything that changes what the room hears answers the room.
         // Queueing a whole file does; asking what already played, or saving it,
         // does not.
-        "skip" | "stop" | "shuffle" | "repeat" | "pause" | "resume" | "clear" | "remove"
-        | "move" | "import" | "join" | "leave" => Audience::Channel,
+        "skip" | "stop" | "fairqueue" | "shuffle" | "repeat" | "pause" | "resume" | "clear"
+        | "remove" | "move" | "import" | "join" | "leave" => Audience::Channel,
         _ => Audience::Requester,
     }
 }
@@ -116,6 +116,7 @@ mod tests {
         assert_eq!(audience_for("skip", None), Audience::Channel);
         assert_eq!(audience_for("stop", None), Audience::Channel);
         assert_eq!(audience_for("move", None), Audience::Channel);
+        assert_eq!(audience_for("fairqueue", None), Audience::Channel);
         assert_eq!(audience_for("shuffle", None), Audience::Channel);
         assert_eq!(audience_for("pause", None), Audience::Channel);
         assert_eq!(audience_for("resume", None), Audience::Channel);

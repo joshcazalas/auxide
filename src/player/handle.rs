@@ -304,6 +304,15 @@ impl GuildPlayerHandle {
             .await?
     }
 
+    pub(crate) async fn set_fair(&self, enabled: bool, channel: u64) -> Result<(), PlayerError> {
+        self.request(|reply| PlayerCommand::SetFair {
+            enabled,
+            channel,
+            reply,
+        })
+        .await?
+    }
+
     /// Turns shuffle on or off, or reorders the waiting tracks once.
     ///
     /// Both use the actor's private random-number generator, so a run is
@@ -311,10 +320,10 @@ impl GuildPlayerHandle {
     ///
     /// # Errors
     ///
-    /// Returns an error if the actor has stopped.
+    /// Returns an error if the actor has stopped or fair queueing controls the order.
     pub async fn shuffle(&self, change: ShuffleChange) -> Result<PlayerTransition, PlayerError> {
         self.request(|reply| PlayerCommand::Shuffle { change, reply })
-            .await
+            .await?
     }
 
     /// Sets what the queue does when a track ends.
@@ -491,6 +500,7 @@ pub fn spawn_guild_player(
         history: VecDeque::new(),
         repeat: RepeatMode::Off,
         shuffle: false,
+        fair: false,
         volume_percent,
         idle_deadline: None,
         scheduled_stop: None,
@@ -589,9 +599,14 @@ pub(super) enum PlayerCommand {
         percent: u16,
         reply: oneshot::Sender<Result<PlayerTransition, PlayerError>>,
     },
+    SetFair {
+        enabled: bool,
+        channel: u64,
+        reply: oneshot::Sender<Result<(), PlayerError>>,
+    },
     Shuffle {
         change: ShuffleChange,
-        reply: oneshot::Sender<PlayerTransition>,
+        reply: oneshot::Sender<Result<PlayerTransition, PlayerError>>,
     },
     SetRepeat {
         repeat: RepeatMode,

@@ -327,7 +327,14 @@ concurrently, and run every control command. Acceptance requires:
    queues only the one video;
 9. `/repeat single` replays a track but still lets `/skip` move on, `/repeat all` cycles without
    ever reaching the idle hold, `/shuffle` picks at random from then on while `/shuffle once`
-   only reorders what is waiting, and `/stop` forgets both;
+   only reorders what is waiting, and `/stop` forgets both.
+   `/fairqueue mode:on` rotates waiting requesters, keeping each listener’s songs in order.
+   `/queue` shows the playing order. Turn shuffle off first. While taking turns, `/move`,
+   `/play-next` and shuffle are unavailable. Repeat-single still loops the current song
+   until skipped or disabled. Repeat-all returns a song to the end of its listener’s list.
+   Multiple-track additions leave the last spot for a single song when the limit is above one.
+   A full queue keeps every accepted track until one finishes or is removed. Turning fair
+   queueing off keeps the displayed order and appends new requests. New sessions default to FIFO.
 10. `/clear` and `/remove` change only what is waiting — the current track keeps playing and the
     channel is kept — and a position printed on any page of `/queue` is the position `/remove`
     takes;

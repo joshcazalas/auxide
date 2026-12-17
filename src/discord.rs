@@ -800,6 +800,7 @@ impl BotRuntime {
             "join" => self.join(authorization).await,
             "leave" => self.leave(ctx, authorization).await,
             "stop" => self.stop(ctx, command, authorization).await,
+            "fairqueue" => self.fair_queue(ctx, command, authorization).await,
             "shuffle" => self.shuffle(ctx, command, authorization).await,
             "repeat" => self.repeat(ctx, command, authorization).await,
             "now-playing" => self.now_playing(authorization).await,
@@ -1208,12 +1209,12 @@ impl BotRuntime {
         if let Some(summary) = duplicate_summary(&bulk) {
             let _ = write!(reply, " {summary}.");
         }
-        let refused = offered - bulk.accepted - bulk.skipped_duplicates;
-        if refused > 0 {
+        if bulk.refused > 0 {
             let _ = write!(
                 reply,
-                " {} did not fit the {}-track queue limit.",
-                refused, self.config.playback.max_queue_length
+                " {} left out. {}",
+                bulk.refused,
+                queue_limit(&bulk, self.config.playback.max_queue_length)
             );
         }
         Ok(InteractionReply::message(reply))
@@ -1275,8 +1276,8 @@ impl BotRuntime {
         let dropped = listed.saturating_sub(played) + bulk.refused;
         if dropped > 0 {
             embed = embed.footer(CreateEmbedFooter::new(format!(
-                "{dropped} of {listed} left out — unplayable, or past the {}-track queue limit",
-                self.config.playback.max_queue_length
+                "{dropped} of {listed} left out (unplayable or no room). {}",
+                queue_limit(&bulk, self.config.playback.max_queue_length)
             )));
         }
         Ok(Announcement::card(embed))
@@ -1307,6 +1308,9 @@ impl BotRuntime {
         }
         if snapshot.repeat != RepeatMode::Off {
             footer.push(format!("Repeat: {}", snapshot.repeat.as_str()));
+        }
+        if snapshot.fair {
+            footer.push("Fair queue: on".to_owned());
         }
         if snapshot.shuffle {
             footer.push("Shuffle: on".to_owned());
@@ -1678,6 +1682,36 @@ impl BotRuntime {
         }))
     }
 
+    async fn fair_queue(
+        &self,
+        ctx: &Context,
+        command: &CommandInteraction,
+        authorization: Authorization,
+    ) -> Result<InteractionReply> {
+        self.require_same_voice(ctx, &authorization).await?;
+        let enabled = match mode_option(command) {
+            Some("on") => true,
+            Some("off") => false,
+            _ => bail!("choose on or off"),
+        };
+        let channel = authorization
+            .voice_channel_id
+            .context("join Auxide's voice channel")?;
+        authorization
+            .session
+            .player
+            .set_fair(enabled, channel)
+            .await?;
+        let requester = mention(authorization.user_id);
+        Ok(InteractionReply::message(if enabled {
+            format!("{requester} turned fair queueing on. Waiting listeners take turns.")
+        } else {
+            format!(
+                "{requester} turned fair queueing off. New tracks go to the end of the displayed queue."
+            )
+        }))
+    }
+
     async fn shuffle(
         &self,
         ctx: &Context,
@@ -1861,6 +1895,14 @@ fn mode_option(command: &CommandInteraction) -> Option<&str> {
 fn member_roles(member: Option<&serenity::model::guild::Member>) -> Result<Vec<u64>> {
     let member = member.context("Discord did not supply server membership for this request")?;
     Ok(member.roles.iter().map(|role| role.get()).collect())
+}
+
+fn queue_limit(bulk: &crate::player::BulkEnqueue, limit: usize) -> String {
+    if bulk.refused > 0 && bulk.transition.snapshot.fair && limit > 1 {
+        format!("Fair queueing reserves the last of {limit} places for a single track.")
+    } else {
+        format!("The queue holds {limit} tracks.")
+    }
 }
 
 fn duplicate_summary(bulk: &crate::player::BulkEnqueue) -> Option<String> {
