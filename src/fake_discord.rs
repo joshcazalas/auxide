@@ -78,6 +78,7 @@ impl Recorded {
 #[derive(Default)]
 struct Recordings {
     requests: Vec<Recorded>,
+    next_interaction: u64,
 }
 
 /// A stand-in for Discord's HTTP API and gateway, on two loopback ports.
@@ -172,7 +173,8 @@ impl FakeDiscord {
     /// Everything recorded after `from`, which is how a test ignores startup.
     #[must_use]
     pub fn requests_since(&self, from: usize) -> Vec<Recorded> {
-        self.requests().split_off(from.min(self.requests().len()))
+        let recorded = self.recordings.lock().unwrap();
+        recorded.requests.get(from..).unwrap_or_default().to_vec()
     }
 
     /// Waits until at least `count` requests have been recorded.
@@ -182,8 +184,12 @@ impl FakeDiscord {
     /// Returns an error if they do not arrive, with what did arrive attached.
     pub async fn settle(&self, count: usize) -> Result<()> {
         let wait = async {
-            while self.requests().len() < count {
-                self.recorded.notified().await;
+            loop {
+                let changed = self.recorded.notified();
+                if self.recordings.lock().unwrap().requests.len() >= count {
+                    break;
+                }
+                changed.await;
             }
         };
         time::timeout(Duration::from_secs(20), wait)
@@ -204,6 +210,59 @@ impl FakeDiscord {
         let _ = self
             .events
             .send(json!({"op": 0, "t": name, "s": 1, "d": data}).to_string());
+    }
+
+    /// Simulate joining, changing rooms, or leaving voice.
+    pub fn voice_state(&self, who: u64, channel: Option<u64>) {
+        self.dispatch(
+            "VOICE_STATE_UPDATE",
+            json!({
+                "guild_id": GUILD_ID.to_string(),
+                "channel_id": channel.map(|id| id.to_string()),
+                "user_id": who.to_string(), "session_id": format!("voice-{who}"),
+                "deaf": false, "mute": false, "self_deaf": false,
+                "self_mute": false, "self_video": false, "suppress": false,
+                "request_to_speak_timestamp": null
+            }),
+        );
+    }
+
+    /// Wait for this particular command's edit or private follow-up, or a
+    /// button's callback. Unrelated announcements can arrive in between.
+    pub async fn interact_as(&self, who: u64, mut interaction: Value) -> Recorded {
+        let (id, start) = {
+            let mut recorded = self.recordings.lock().unwrap();
+            recorded.next_interaction += 1;
+            (10_000 + recorded.next_interaction, recorded.requests.len())
+        };
+        let token = format!("test-{id}-token");
+        let button = interaction["type"] == 3;
+        interaction["id"] = id.to_string().into();
+        interaction["token"] = token.clone().into();
+        interaction["user"]["id"] = who.to_string().into();
+        interaction["member"]["user"]["id"] = who.to_string().into();
+        self.dispatch("INTERACTION_CREATE", interaction);
+        let reply = async {
+            loop {
+                let changed = self.recorded.notified();
+                if let Some(request) = self.requests_since(start).into_iter().find(|r| {
+                    r.path.contains(&token)
+                        && r.method != "DELETE"
+                        && r.path.ends_with("/callback") == button
+                }) {
+                    return request;
+                }
+                changed.await;
+            }
+        };
+        time::timeout(Duration::from_secs(10), reply)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "no answer for {token}, saw {:#?}",
+                    self.requests_since(start)
+                )
+            })
     }
 
     fn record(&self, request: Recorded) {
