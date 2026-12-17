@@ -311,12 +311,13 @@ concurrently, and run every control command. Acceptance requires:
 5. a track that cannot be resolved names itself and its reason in the channel rather than only in
    the journal, and revoking **Send Messages** degrades that to a logged warning without
    interrupting playback;
-6. an emptied queue holds the voice channel for `playback.idle_timeout_seconds` and any track
-   queued inside that window cancels the pending disconnect, while `/stop` and the departure of
-   the last person leaving pauses rather than ending the session — lifting when anybody comes
-   back, and expiring into a departure that says why if nobody does;
-7. `/pause` holds a track and starts the same countdown, `/resume` cancels it, and `/volume`
-   changes the level of what is playing and of everything queued behind it;
+6. when the queue runs out, Auxide stays connected for `playback.idle_timeout_seconds`.
+   Starting another track cancels the countdown. `/stop` clears the queue and disconnects
+   immediately.
+7. when the last listener leaves, playback pauses until someone returns. A manual `/pause`
+   requires `/resume` even if listeners rejoin. Both pauses use the same idle timeout. If it
+   expires, Auxide clears the queue and leaves. `/volume` changes the level for the current
+   track and the rest of the queue.
 8. a playlist link queues its tracks in one step and one message, stops at
    `playback.max_queue_length`, says how many it left out, and a `watch?v=…&list=…` link still
    queues only the one video;
