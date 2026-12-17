@@ -81,6 +81,22 @@ pkgs.testers.runNixOSTest {
         machine.fail("su -s /bin/sh nobody -c 'cat /var/lib/auxide-secrets/bot.cred'")
         machine.fail("su -s /bin/sh nobody -c 'auxide-credential status'")
 
+    with subtest("invalid rotations preserve the encrypted credential"):
+        def rotate(prompt: str) -> str:
+            script = (
+                "function systemd-ask-password() { " + prompt + "; }; "
+                "export -f systemd-ask-password; auxide-credential rotate"
+            )
+            return "bash -c " + shlex.quote(script)
+
+        checksum = "sha256sum /var/lib/auxide-secrets/bot.cred"
+        before = machine.succeed(checksum)
+        for prompt in ["true", "printf '   '", "printf '%04097d' 1"]:
+            machine.fail(rotate(prompt))
+            assert machine.succeed(checksum) == before
+        machine.succeed(rotate("printf fixture-token"))
+        machine.succeed("auxide-credential status")
+
     with subtest("the provider recovers independently of the bot"):
         bot_pid = machine.succeed("systemctl show auxide -p MainPID --value")
         machine.succeed("systemctl kill -s KILL auxide-pot-provider.service")
