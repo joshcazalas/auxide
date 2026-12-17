@@ -301,6 +301,16 @@ async fn play(request: &ChunkedHttpRequest) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn fetch_respects_small_and_unaligned_byte_limits() {
+    for wanted in [1, 65_537] {
+        let origin = origin(media(100_000), vec![Reply::Full; 2]).await;
+        let sample = request(&origin.url).reach(wanted).await.unwrap();
+        assert_eq!(sample.fetched, wanted);
+        assert_eq!(sample.total, Some(100_000));
+    }
+}
+
+#[tokio::test]
 async fn a_known_length_never_enables_seeking() {
     let body = media(8192);
     let origin = origin(Arc::clone(&body), vec![Reply::Full; 2]).await;
