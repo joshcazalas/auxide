@@ -46,10 +46,10 @@ max_guilds = 50
 # announce_tracks = false
 
 [playback]
-# How long Auxide waits in a voice channel after its queue runs dry. Every track
-# that starts playing resets it, so only a channel nobody queues anything in
-# reaches the disconnect. Leaving the channel empty of people ends the session
-# straight away regardless of this.
+# How long Auxide stays connected after the queue runs out or playback pauses.
+# When the last listener leaves, playback pauses and resumes if someone returns
+# before the timeout. An explicit /pause needs /resume. If the timer expires,
+# Auxide clears the queue and leaves. /stop does both immediately.
 idle_timeout_seconds = 900
 max_track_duration_seconds = 14400
 max_queue_length = 100
