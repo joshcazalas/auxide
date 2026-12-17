@@ -46,7 +46,8 @@ voice. [ADR 0001](docs/adr/0001-rust-serenity-songbird.md) explains the choice o
 
 ## Source policy
 
-YouTube support is limited to public, unauthenticated, non-live videos. Auxide does not accept
+YouTube support is limited to public, unauthenticated, non-live videos with direct HTTPS audio.
+HLS-only videos are skipped so downloads stay bounded and can be cancelled. Auxide does not accept
 cookies, log into Google accounts, bypass DRM or access controls, or keep complete media files.
 The adapter can be disabled independently with `youtube.enabled = false`. You are responsible for
 using sources and content you are permitted to play; this repository does not claim that technical

@@ -12,14 +12,14 @@ use std::{
 use anyhow::{Context as _, Result, bail};
 use reqwest::Client as HttpClient;
 use songbird::input::{
-    AudioStream, HlsRequest, Input, LiveInput,
+    AudioStream, Input, LiveInput,
     codecs::{get_codec_registry, get_probe},
     core::io::MediaSource,
 };
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-use self::http::{CHUNK_TIMEOUT, convert_headers};
+use self::http::CHUNK_TIMEOUT;
 use crate::source::{SourceResolver, TrackMetadata};
 
 /// Includes resolution, fetching the headers, and opening the decoder.
@@ -56,8 +56,6 @@ impl AudioPipeline {
     pub fn new(resolver: Arc<dyn SourceResolver>, output_volume: f32) -> Result<Self> {
         let http = HttpClient::builder()
             .connect_timeout(Duration::from_secs(10))
-            // Also bounds reads made by Songbird's HLS input. Ranged requests
-            // have an additional deadline covering the entire chunk.
             .read_timeout(CHUNK_TIMEOUT)
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 let target = attempt.url();
@@ -128,20 +126,11 @@ impl AudioPipeline {
         health: StreamHealth,
     ) -> Result<Input> {
         let audio = self.resolver.resolve(track).await?;
-        let input = match audio.protocol.as_deref() {
-            None | Some("https") => Input::Lazy(Box::new(self.chunked_request(
-                track,
-                &audio,
-                cancellation.clone(),
-            )?)),
-            Some("m3u8" | "m3u8_native") => HlsRequest::new_with_headers(
-                self.http.clone(),
-                audio.stream_url.to_string(),
-                convert_headers(&audio.headers)?,
-            )
-            .into(),
-            Some(protocol) => bail!("source selected unsupported media protocol {protocol:?}"),
-        };
+        let input = Input::Lazy(Box::new(self.chunked_request(
+            track,
+            &audio,
+            cancellation.clone(),
+        )?));
         let Input::Live(LiveInput::Raw(stream), recipe) = input.make_live_async().await? else {
             bail!("audio source did not provide a raw stream");
         };
@@ -205,10 +194,6 @@ impl AudioPipeline {
     /// this does not read.
     pub async fn reach(&self, track: &TrackMetadata, wanted: u64) -> Result<MediaReach> {
         let audio = self.resolver.resolve(track).await?;
-        match audio.protocol.as_deref() {
-            None | Some("https") => {}
-            Some(protocol) => bail!("media is served over {protocol:?}, which this cannot read"),
-        }
         let request = self.chunked_request(track, &audio, CancellationToken::new())?;
         request.reach(wanted).await
     }
@@ -237,8 +222,7 @@ impl StreamHealth {
     }
 }
 
-/// Also checks cancellation during parsing HLS inputs, whose network reads are
-/// owned by Songbird. The client's read timeout bounds an in-flight HLS read.
+/// Keep the network input sequential and stop decoding when cancelled.
 struct SequentialInput {
     health: StreamHealth,
     inner: Box<dyn MediaSource>,

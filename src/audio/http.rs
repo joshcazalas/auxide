@@ -157,6 +157,11 @@ impl AudioPipeline {
         audio: &ResolvedAudio,
         cancellation: CancellationToken,
     ) -> Result<ChunkedHttpRequest> {
+        // Segment playlists would bypass the cancellation, host and buffering
+        // limits enforced by this reader. Reject them before any network I/O.
+        if audio.protocol.as_deref() != Some("https") {
+            anyhow::bail!("the source did not provide a direct HTTPS audio stream");
+        }
         Ok(ChunkedHttpRequest {
             client: self.http.clone(),
             resolver: Arc::clone(&self.resolver),
@@ -568,7 +573,7 @@ impl ChunkedHttpStream {
         // Offsets belong to one encoding of the video. Even the same video
         // can resolve to a different container, bitrate, or HLS playlist.
         let format = audio.byte_format();
-        if !matches!(audio.protocol.as_deref(), None | Some("https"))
+        if audio.protocol.as_deref() != Some("https")
             || (offset != 0 && (format.is_none() || format != self.request.format_id.as_deref()))
         {
             return Err(AudioStreamError::Fail(
@@ -609,7 +614,7 @@ impl Compose for ChunkedHttpRequest {
     }
 }
 
-pub(super) fn convert_headers(headers: &BTreeMap<String, String>) -> Result<HeaderMap> {
+fn convert_headers(headers: &BTreeMap<String, String>) -> Result<HeaderMap> {
     let mut converted = HeaderMap::with_capacity(headers.len());
     for (name, value) in headers {
         let name = HeaderName::from_bytes(name.as_bytes())

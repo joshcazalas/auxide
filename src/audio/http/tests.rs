@@ -176,6 +176,22 @@ fn request(url: &str) -> ChunkedHttpRequest {
 }
 
 #[tokio::test]
+async fn playback_and_probes_reject_playlists_before_downloading() {
+    let url = "https://example.test/audio";
+    let pipeline = pipeline(url);
+    let track = request(url).track;
+    let mut audio = pipeline.resolver.resolve(&track).await.unwrap();
+    for protocol in [Some("m3u8"), Some("m3u8_native"), None] {
+        audio.protocol = protocol.map(str::to_owned);
+        assert!(
+            pipeline
+                .chunked_request(&track, &audio, CancellationToken::new())
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_exhausted_refresh_budget_stops_before_another_lookup() {
     // UnusedResolver panics if we reach the network recovery path again.
     let mut stream = request("https://expired.example.test/media").open(1024);
