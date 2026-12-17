@@ -345,13 +345,14 @@ impl GuildPlayerHandle {
         &self,
         playback_id: PlaybackId,
         unavailable: bool,
+        connected: bool,
     ) -> Result<PlayerTransition, PlayerError> {
         self.request(|reply| PlayerCommand::TrackFinished {
             playback_id,
             reason: if unavailable {
                 Departure::SourceUnavailable
             } else {
-                Departure::PreparationFailed
+                Departure::PreparationFailed { connected }
             },
             reply,
         })

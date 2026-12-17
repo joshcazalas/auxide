@@ -520,7 +520,7 @@ async fn an_external_move_changes_the_room_for_queue_operations() {
     let restarted = player.join(20).await.unwrap();
     assert_ne!(restarted.playback_id, first_attempt);
     let late = player
-        .preparation_failed(first_attempt, true)
+        .preparation_failed(first_attempt, true, true)
         .await
         .unwrap();
     assert_eq!(late.directive, PlaybackDirective::None);
@@ -1259,12 +1259,12 @@ async fn an_outage_preserves_requests_accepted_during_recovery() {
         .await
         .unwrap();
     player
-        .preparation_failed(playing(&player), false)
+        .preparation_failed(playing(&player), false, true)
         .await
         .unwrap();
     player.enqueue(item(3), 10).await.unwrap();
     let parked = player
-        .preparation_failed(playing(&player), false)
+        .preparation_failed(playing(&player), false, true)
         .await
         .unwrap();
     assert_eq!(parked.directive, PlaybackDirective::Disconnect);
@@ -1279,7 +1279,7 @@ async fn unavailable_resolver_parks_even_a_single_track() {
     let (player, _transitions, task) = spawn_guild_player(7, 2, 8, 1, Duration::from_secs(30), 50);
     player.enqueue(item(1), 10).await.unwrap();
     let parked = player
-        .preparation_failed(playing(&player), true)
+        .preparation_failed(playing(&player), true, true)
         .await
         .unwrap();
     assert_eq!(parked.directive, PlaybackDirective::Disconnect);

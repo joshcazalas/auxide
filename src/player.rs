@@ -206,7 +206,7 @@ enum Departure {
     Finished,
     Skipped,
     Failed,
-    PreparationFailed,
+    PreparationFailed { connected: bool },
     SourceUnavailable,
 }
 
@@ -888,7 +888,8 @@ impl GuildPlayer {
             return self.transition(PlaybackDirective::None);
         }
         if reason == Departure::SourceUnavailable
-            || (reason == Departure::PreparationFailed && self.failed_predecessor.is_some())
+            || (matches!(reason, Departure::PreparationFailed { .. })
+                && self.failed_predecessor.is_some())
         {
             // A concurrent enqueue may already have filled the freed slot.
             // Never evict an accepted request or exceed the configured bound.
@@ -904,6 +905,13 @@ impl GuildPlayer {
         let directive = self
             .advance(finished, reason)
             .map_or(PlaybackDirective::Stop, PlaybackDirective::Play);
+        if self.current.is_none()
+            && matches!(reason, Departure::PreparationFailed { connected: false })
+        {
+            // The worker never joined. There is no connection to hold or
+            // announce leaving, and a fresh join must be possible immediately.
+            self.clear();
+        }
         self.transition(directive)
     }
 
@@ -922,7 +930,7 @@ impl GuildPlayer {
         self.hold = None;
         self.votes.clear();
         self.failed_predecessor = None;
-        if reason == Departure::PreparationFailed && !self.pending.is_empty() {
+        if matches!(reason, Departure::PreparationFailed { .. }) && !self.pending.is_empty() {
             self.failed_predecessor.clone_from(&left);
         }
         if matches!(reason, Departure::Finished | Departure::Skipped)
