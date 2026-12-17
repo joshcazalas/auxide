@@ -697,7 +697,10 @@ impl BotRuntime {
         // see a duplicate prompt, just like a private search picker.
         if audience == Audience::Channel && !reply.components.is_empty() {
             if let Err(error) = command.delete_response(&ctx.http).await {
+                // A follow-up can inherit the original public deferral until it is removed.
+                self.observability.record_interaction(false);
                 tracing::warn!(%error, "failed to withdraw the public placeholder");
+                return;
             }
             let result = command
                 .create_followup(
@@ -1176,7 +1179,7 @@ impl BotRuntime {
         // after filtering repeats so later distinct tracks can still fit.
         let mut tracks = Vec::with_capacity(offered);
         for track in export.tracks {
-            self.resolver.accepts(&track.canonical_url)?;
+            self.resolver.validate_import(&track)?;
             tracks.push(QueueItem::new(
                 track,
                 authorization.user_id,
@@ -1276,7 +1279,7 @@ impl BotRuntime {
         let dropped = listed.saturating_sub(played) + bulk.refused;
         if dropped > 0 {
             embed = embed.footer(CreateEmbedFooter::new(format!(
-                "{dropped} of {listed} left out — unplayable, or past the {}-track queue limit",
+                "{dropped} of {listed} left out (unplayable, beyond the first {} entries, or no room).",
                 self.config.playback.max_queue_length
             )));
         }
@@ -1686,21 +1689,28 @@ impl BotRuntime {
     async fn handle_component(&self, ctx: &Context, component: &ComponentInteraction) {
         let result = self.dispatch_component(ctx, component).await;
         let succeeded = result.is_ok();
-        let reply = result.unwrap_or_else(|error| {
-            tracing::warn!(%error, custom_id = %component.data.custom_id, "component interaction failed");
-            InteractionReply::message(format!("Unable to use that selection: {error}"))
-        });
-        let announcement = reply.announcement;
-        let response = component
-            .create_response(
-                &ctx.http,
+        let (response, announcement) = match result {
+            Ok(reply) => (
                 CreateInteractionResponse::UpdateMessage(
                     update_message(reply.content)
                         .embeds(reply.embeds)
                         .components(reply.components),
                 ),
-            )
-            .await;
+                reply.announcement,
+            ),
+            Err(error) => {
+                // A second click on a spent picker must not replace a newer
+                // prompt that now occupies the same message.
+                tracing::warn!(%error, custom_id = %component.data.custom_id, "component interaction failed");
+                (
+                    CreateInteractionResponse::Message(response_message(format!(
+                        "Unable to use that selection: {error}"
+                    ))),
+                    None,
+                )
+            }
+        };
+        let response = component.create_response(&ctx.http, response).await;
         self.observability
             .record_interaction(succeeded && response.is_ok());
         if let Err(error) = response {
@@ -2426,6 +2436,23 @@ mod tests {
             });
             assert!(reply.unwrap().content.contains("track changed"));
         }
+    }
+
+    #[test]
+    fn stale_duplicate_confirmations_expire_with_the_search_picker() {
+        let choice = PendingSearch {
+            duplicates: Duplicates::Confirm(crate::player::PlaybackId::default(), Some(10)),
+            placement: Placement::Back,
+            created_at: Instant::now().checked_sub(SEARCH_SELECTION_TTL).unwrap(),
+            guild_id: 1,
+            response_channel_id: 2,
+            voice_channel_id: 10,
+            user_id: 3,
+            tracks: vec![track("song")],
+        };
+        let mut choices = HashMap::from([(Uuid::new_v4(), choice)]);
+        prune_searches(&mut choices);
+        assert!(choices.is_empty());
     }
 
     #[test]

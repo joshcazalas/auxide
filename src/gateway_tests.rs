@@ -370,6 +370,47 @@ async fn leaving_during_a_lookup_does_not_start_playback_in_the_old_room() {
 }
 
 #[tokio::test]
+async fn retrying_a_spent_picker_keeps_its_new_duplicate_prompt_intact() {
+    let (fake, cancel, _token) = start(FakeVoice::new()).await;
+    command_reply(
+        &fake,
+        "play",
+        vec![string_option("query", "https://youtu.be/aaa")],
+    )
+    .await;
+    let picker = command_reply(&fake, "play", vec![string_option("query", "song")]).await;
+    let old = picker["components"][0]["components"][0]["custom_id"]
+        .as_str()
+        .unwrap();
+    let click = async |id: &str| {
+        let start = fake.requests().len();
+        let mut event = fake.button(id);
+        event["id"] = format!("{}", 900 + start).into();
+        event["token"] = format!("click-{start}").into();
+        fake.dispatch("INTERACTION_CREATE", event);
+        fake.settle(start + 1).await.unwrap();
+        fake.requests_since(start).remove(0)
+    };
+    let prompt = click(old).await;
+    assert_eq!(prompt.callback_type(), Some(7));
+    let cancel_id = prompt.body["data"]["components"][0]["components"][1]["custom_id"]
+        .as_str()
+        .unwrap();
+    let retry = click(old).await;
+    assert_eq!(retry.callback_type(), Some(4));
+    assert!(retry.is_ephemeral());
+    let cancelled = click(cancel_id).await;
+    assert_eq!(cancelled.callback_type(), Some(7));
+    assert!(
+        cancelled.body["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Cancelled")
+    );
+    cancel.cancel();
+}
+
+#[tokio::test]
 async fn duplicate_requests_get_a_private_single_use_confirmation() {
     let (fake, cancel, _token) = start(FakeVoice::new()).await;
     let query = || vec![string_option("query", "https://youtu.be/aaa")];
