@@ -42,7 +42,15 @@ pub(super) const RETIRED_COMMANDS: [&str; 4] = ["seek", "forward", "rewind", "re
 const HELP_GROUPS: [(&str, &[&str]); 4] = [
     (
         "Playing",
-        &["play", "now-playing", "skip", "pause", "resume", "volume"],
+        &[
+            "play",
+            "play-next",
+            "now-playing",
+            "skip",
+            "pause",
+            "resume",
+            "volume",
+        ],
     ),
     (
         "The queue",
@@ -105,22 +113,27 @@ pub(super) fn help_text() -> String {
     text
 }
 
+fn query_option() -> CreateCommandOption {
+    CreateCommandOption::new(
+        CommandOptionType::String,
+        "query",
+        "YouTube URL or search terms",
+    )
+    .required(true)
+    .set_autocomplete(true)
+    .min_length(1)
+    .max_length(200)
+}
+
 /// Commands about what is playing now.
 fn playing_commands() -> Vec<CreateCommand> {
     vec![
         CreateCommand::new("play")
             .description("Queue a YouTube URL or search")
-            .add_option(
-                CreateCommandOption::new(
-                    CommandOptionType::String,
-                    "query",
-                    "YouTube URL or search terms",
-                )
-                .required(true)
-                .set_autocomplete(true)
-                .min_length(1)
-                .max_length(200),
-            ),
+            .add_option(query_option()),
+        CreateCommand::new("play-next")
+            .description("Queue one video or search result directly after this track")
+            .add_option(query_option()),
         CreateCommand::new("queue")
             .description("Show the current queue")
             .add_option(

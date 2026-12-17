@@ -12,7 +12,7 @@ use tokio::{
 };
 
 use super::{
-    BulkEnqueue, ClearOutcome, Departure, GuildPlayer, Hold, PlaybackId, PlayerError,
+    BulkEnqueue, ClearOutcome, Departure, GuildPlayer, Hold, Placement, PlaybackId, PlayerError,
     PlayerSnapshot, PlayerTransition, QueueItem, Release, RemoveOutcome, RemovedTracks, RepeatMode,
     ShuffleChange, SkipOutcome, SkipVerdict,
 };
@@ -41,8 +41,19 @@ impl GuildPlayerHandle {
         item: QueueItem,
         voice_channel_id: u64,
     ) -> Result<PlayerTransition, PlayerError> {
+        self.enqueue_at(item, voice_channel_id, Placement::Back)
+            .await
+    }
+
+    pub(crate) async fn enqueue_at(
+        &self,
+        item: QueueItem,
+        voice_channel_id: u64,
+        placement: Placement,
+    ) -> Result<PlayerTransition, PlayerError> {
         self.request(|reply| PlayerCommand::Enqueue {
             item: Box::new(item),
+            placement,
             voice_channel_id,
             reply,
         })
@@ -475,6 +486,7 @@ pub fn spawn_guild_player(
 #[derive(Debug)]
 pub(super) enum PlayerCommand {
     Enqueue {
+        placement: Placement,
         item: Box<QueueItem>,
         voice_channel_id: u64,
         reply: oneshot::Sender<Result<PlayerTransition, PlayerError>>,
