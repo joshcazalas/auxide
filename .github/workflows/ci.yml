@@ -84,12 +84,10 @@ jobs:
       - name: Install Nix
         uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
 
-      - name: Evaluate every output and require complete CI check coverage
-        run: |
-          nix flake check --no-build
-          ./scripts/build-ci-check-group.sh validate
+      - name: Evaluate every flake output
+        run: nix flake check --no-build
 
-      - name: Build module and credential helper checks
+      - name: Require complete check coverage and build module and credential helper checks
         run: ./scripts/build-ci-check-group.sh nix
 
   container:
@@ -120,14 +118,16 @@ jobs:
       - name: Cache the Auxide package
         uses: ./.github/actions/cache-auxide
 
-      - name: Build the package and OCI image
-        run: |
-          ./scripts/build-ci-check-group.sh container
-          nix build --out-link "${RUNNER_TEMP}/auxide-cache-root" .#auxide
+      - name: Build the package, OCI image, and container test environment
+        run: ./scripts/build-ci-check-group.sh container
+
+      - name: Retain the package for the shared Nix cache
+        if: github.ref == 'refs/heads/main'
+        run: nix build --out-link "${RUNNER_TEMP}/auxide-cache-root" .#auxide
 
       - name: Test container startup and Compose with networking disabled
         run: |
-          image="$(nix build --no-link --print-out-paths .#oci-image)"
+          image="$(nix eval --raw .#oci-image.outPath)"
           nix develop .#container-test --command ./scripts/test-container.sh "${image}"
 
   nixos:

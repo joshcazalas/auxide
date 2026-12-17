@@ -45,16 +45,23 @@
             pname = "auxide";
             inherit version;
             env.AUXIDE_RELEASE_VERSION = version;
-            # Only Rust build inputs affect this derivation. Editing a workflow,
-            # runbook, or NixOS module must not invalidate the release binary.
-            # Add any future build scripts/assets here when Cargo consumes them.
+            # Cargo builds the binary here. The Rust job runs the tests from
+            # the full checkout, including integration fixtures and mocks.
             src = pkgs.lib.fileset.toSource {
               root = ./.;
               fileset = pkgs.lib.fileset.unions [
                 ./Cargo.toml
                 ./Cargo.lock
-                ./src
-                ./tests
+                (pkgs.lib.fileset.difference ./src (
+                  pkgs.lib.fileset.unions [
+                    ./src/audio/http/tests.rs
+                    ./src/discord/playback/tests.rs
+                    ./src/fake_discord.rs
+                    ./src/gateway_tests.rs
+                    ./src/gateway_tests
+                    ./src/player/tests.rs
+                  ]
+                ))
               ];
             };
             cargoLock.lockFile = ./Cargo.lock;

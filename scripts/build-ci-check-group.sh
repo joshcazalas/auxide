@@ -39,5 +39,9 @@ done
 if [[ "${requested_group}" == validate ]]; then
   echo "Every flake check has a CI group."
 else
+  if [[ "${requested_group}" == container ]]; then
+    # Let Nix fetch Docker, Compose and Skopeo during the long Rust build.
+    selected+=(".#devShells.x86_64-linux.container-test")
+  fi
   nix build --no-link --print-build-logs "${selected[@]}"
 fi
