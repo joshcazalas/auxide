@@ -236,7 +236,10 @@ impl YouTubeResolver {
             .filter(|line| !line.is_empty())
             .map(|line| {
                 serde_json::from_slice(line).map_err(|error| {
-                    SourceError::InvalidResponse(format!("invalid yt-dlp JSON: {error}"))
+                    SourceError::InvalidResponse(format!(
+                        "invalid yt-dlp JSON at column {}",
+                        error.column()
+                    ))
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -473,29 +476,26 @@ struct YtDlpEntry {
     playlist_count: Option<u32>,
 }
 
+/// Resolver output may contain signed URLs, headers and credential paths.
+/// Only fixed descriptions may reach logs or a Discord response.
 fn sanitize_stderr(stderr: &[u8]) -> String {
-    let value = String::from_utf8_lossy(stderr);
-    let value = value.trim();
-    if value.is_empty() {
-        return "yt-dlp did not provide an error message".to_owned();
-    }
-
-    value
-        .split_whitespace()
-        .map(|part| {
-            if let Ok(mut url) = Url::parse(part) {
-                url.set_query(None);
-                url.set_fragment(None);
-                url.to_string()
-            } else {
-                part.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(2048)
-        .collect()
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let message = if text.contains("http error 429") {
+        "YouTube is rate limiting requests (HTTP 429)"
+    } else if text.contains("http error 403") {
+        "YouTube refused the media request (HTTP 403)"
+    } else if text.contains("requested format is not available") {
+        "no supported audio format is available"
+    } else if text.contains("private video") || text.contains("video unavailable") {
+        "the video is unavailable or private"
+    } else if text.contains("sign in") {
+        "YouTube requires sign-in or verification"
+    } else if text.contains("timed out") {
+        "the source request timed out"
+    } else {
+        "yt-dlp could not resolve the requested media"
+    };
+    message.to_owned()
 }
 
 #[cfg(test)]
@@ -762,9 +762,21 @@ mod tests {
     }
 
     #[test]
-    fn redacts_query_parameters_from_resolver_errors() {
-        let error = sanitize_stderr(b"failed https://example.com/audio?token=secret now");
-        assert!(!error.contains("secret"));
-        assert!(error.contains("https://example.com/audio"));
+    fn resolver_errors_never_echo_untrusted_output() {
+        for stderr in [
+            "failed https://example.com/audio?token=hidden",
+            "failed 'https://cdn.example.test/audio?sig=hidden'",
+            "https://user:hidden@example.test/pot/hidden/media",
+            "unexpected output with hidden values",
+        ] {
+            assert_eq!(
+                sanitize_stderr(stderr.as_bytes()),
+                "yt-dlp could not resolve the requested media"
+            );
+        }
+        assert_eq!(
+            sanitize_stderr(b"HTTP Error 403: forbidden (https://example.test/pot/hidden/)"),
+            "YouTube refused the media request (HTTP 403)"
+        );
     }
 }
