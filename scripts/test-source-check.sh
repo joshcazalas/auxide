@@ -21,7 +21,7 @@ fi
 
 case "${command}" in
 youtube-search|youtube-inspect)
-  printf 'abcdefghijk\t60\tA playable track\n'
+  printf 'abcdefghijk\t%s\tA playable track\n' "${PROBE_TEST_SECONDS:-210}"
   if [[ "${command}" == youtube-search && -n "${PROBE_TEST_SECOND:-}" ]]; then
     printf 'other_video\t180\tAnother track\n'
   fi
@@ -37,7 +37,7 @@ youtube-fetch)
   esac
   ;;
 youtube-probe)
-  [[ $# == 3 && "$1" == "https://www.youtube.com/watch?v=${PROBE_TEST_ID:-abcdefghijk}" && "$2" == --packets && "$3" == 250 ]] || exit 92
+  [[ $# == 3 && "$1" == "https://www.youtube.com/watch?v=${PROBE_TEST_ID:-abcdefghijk}" && "$2" == --packets && "$3" == 30000 ]] || exit 92
   printf '%s\n' "${PROBE_TEST_DECODE}"
   ;;
 *) exit 93 ;;
@@ -55,7 +55,7 @@ check() {
     PROBE_TEST_CONFIG="${test_directory}/config with spaces.toml" \
     PROBE_TEST_FAIL='' \
     PROBE_TEST_FETCH=$'2097152\t4194304' \
-    PROBE_TEST_DECODE=$'abcdefghijk\t250\t240000\tfalse' \
+    PROBE_TEST_DECODE=$'abcdefghijk\t10500\t10080000\ttrue' \
     "$@" "${repo_root}/scripts/source-check.sh" 2>&1)"; then
     status=0
   else
@@ -80,17 +80,28 @@ check() {
   cases=$((cases + 1))
 }
 
-check pass 'delivered sample and decoded packet limit'
+check pass 'delivered sample and decoded whole song'
+check pass 'shortest eligible song' PROBE_TEST_SECONDS=120
+check pass 'longest eligible song' PROBE_TEST_SECONDS=300
+check fetch 'only a short clip' PROBE_TEST_SECONDS=119
+check fetch 'only a long mix' PROBE_TEST_SECONDS=301
+check search 'malformed duration' PROBE_TEST_SECONDS=08
+check search 'oversize duration' PROBE_TEST_SECONDS=18446744073709551615
+for seconds in 30 7200; do
+  check pass 'skip out-of-range result before downloading it' PROBE_TEST_SECONDS="${seconds}" \
+    PROBE_TEST_FETCH=unexpected PROBE_TEST_SECOND=$'2097152\t4194304' \
+    PROBE_TEST_ID=other_video PROBE_TEST_DECODE=$'other_video\t9000\t8640000\ttrue'
+done
 check pass 'unknown content length' PROBE_TEST_FETCH=$'1572864\t'
 check fetch 'complete short track alone' PROBE_TEST_FETCH=$'100\t100'
 check fetch 'all tracks short' PROBE_TEST_FETCH=$'100\t100' PROBE_TEST_SECOND=$'200\t200'
 check fetch 'partial transfer is final' PROBE_TEST_FETCH=$'99\t100' PROBE_TEST_SECOND=$'2097152\t4194304'
 check fetch 'partial transfer after short track' PROBE_TEST_FETCH=$'100\t100' PROBE_TEST_SECOND=$'1048576\t4194304'
 check pass 'second track meets threshold and decodes' PROBE_TEST_FETCH=$'100\t100' \
-  PROBE_TEST_SECOND=$'1572864\t4194304' PROBE_TEST_ID=other_video PROBE_TEST_DECODE=$'other_video\t250\t240000\tfalse'
+  PROBE_TEST_SECOND=$'1572864\t4194304' PROBE_TEST_ID=other_video PROBE_TEST_DECODE=$'other_video\t9000\t8640000\ttrue'
 check pass 'exact threshold' PROBE_TEST_FETCH=$'1572864\t1572864'
-check pass 'decoded short track reaches EOF' PROBE_TEST_DECODE=$'abcdefghijk\t8\t7680\ttrue'
-check pass 'EOF at packet limit' PROBE_TEST_DECODE=$'abcdefghijk\t250\t240000\ttrue'
+check decode 'old five-second sample' PROBE_TEST_DECODE=$'abcdefghijk\t250\t240000\tfalse'
+check decode 'packet cap reached before EOF' PROBE_TEST_DECODE=$'abcdefghijk\t30000\t28800000\tfalse'
 
 check fetch 'empty advertised short track' PROBE_TEST_FETCH=$'0\t100'
 check fetch 'truncated short track' PROBE_TEST_FETCH=$'99\t100'
@@ -107,19 +118,19 @@ check fetch 'extra byte-count column' PROBE_TEST_FETCH=$'100\t100\textra'
 check fetch 'extra byte-count row' PROBE_TEST_FETCH=$'100\t100\n100\t100'
 check fetch 'missing length separator' PROBE_TEST_FETCH='2097152'
 
-check decode 'bytes arrive but no audio frames' PROBE_TEST_DECODE=$'abcdefghijk\t250\t0\tfalse'
+check decode 'bytes arrive but no audio frames' PROBE_TEST_DECODE=$'abcdefghijk\t250\t0\ttrue'
 check decode 'zero decoded packets' PROBE_TEST_DECODE=$'abcdefghijk\t0\t1\ttrue'
 check decode 'premature decode without EOF' PROBE_TEST_DECODE=$'abcdefghijk\t8\t7680\tfalse'
-check decode 'packet limit exceeded' PROBE_TEST_DECODE=$'abcdefghijk\t251\t240960\tfalse'
-check decode 'wrong decoded video' PROBE_TEST_DECODE=$'other_video\t250\t240000\tfalse'
+check decode 'packet limit exceeded' PROBE_TEST_DECODE=$'abcdefghijk\t30001\t28800960\ttrue'
+check decode 'wrong decoded video' PROBE_TEST_DECODE=$'other_video\t9000\t8640000\ttrue'
 check decode 'invalid EOF flag' PROBE_TEST_DECODE=$'abcdefghijk\t250\t240000\tunknown'
-check decode 'invalid packet count' PROBE_TEST_DECODE=$'abcdefghijk\ttwo\t240000\tfalse'
-check decode 'negative frame count' PROBE_TEST_DECODE=$'abcdefghijk\t250\t-1\tfalse'
-check decode 'overflowing frame count' PROBE_TEST_DECODE=$'abcdefghijk\t250\t18446744073709551615\tfalse'
-check decode 'missing frame count' PROBE_TEST_DECODE=$'abcdefghijk\t250\t\tfalse'
+check decode 'invalid packet count' PROBE_TEST_DECODE=$'abcdefghijk\ttwo\t240000\ttrue'
+check decode 'negative frame count' PROBE_TEST_DECODE=$'abcdefghijk\t250\t-1\ttrue'
+check decode 'overflowing frame count' PROBE_TEST_DECODE=$'abcdefghijk\t250\t18446744073709551615\ttrue'
+check decode 'missing frame count' PROBE_TEST_DECODE=$'abcdefghijk\t250\t\ttrue'
 check decode 'missing EOF flag' PROBE_TEST_DECODE=$'abcdefghijk\t250\t240000'
-check decode 'extra decode column' PROBE_TEST_DECODE=$'abcdefghijk\t250\t240000\tfalse\textra'
-check decode 'extra decode row' PROBE_TEST_DECODE=$'abcdefghijk\t250\t240000\tfalse\nextra'
+check decode 'extra decode column' PROBE_TEST_DECODE=$'abcdefghijk\t10500\t10080000\ttrue\textra'
+check decode 'extra decode row' PROBE_TEST_DECODE=$'abcdefghijk\t10500\t10080000\ttrue\nextra'
 
 check search 'failed search' PROBE_TEST_FAIL=youtube-search
 check inspect 'failed metadata resolution' PROBE_TEST_FAIL=youtube-inspect

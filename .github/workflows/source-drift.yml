@@ -113,9 +113,9 @@ jobs:
 
           **Which probe failed narrows it a long way.** \`inspect\`, \`search\`, or \`playlist\` means the answers about a track changed shape: yt-dlp usually needs updating, or the fields \`ENTRY_TEMPLATE\` names have moved.
 
-          If \`fetch\` fails with HTTP 403 on the first byte range, check the pinned yt-dlp version and any pending nixpkgs update. A stale extractor can still return valid metadata. If playback stops after the first megabyte, check the proof-of-origin token provider and \`youtube.player_clients\`.
+          If \`fetch\` cannot find a suitable 2–5 minute result, check the search results first. For HTTP 403 on the first byte range, check the pinned yt-dlp version and any pending nixpkgs update. A stale extractor can still return valid metadata. If playback stops after the first megabyte, check the proof-of-origin token provider and \`youtube.player_clients\`.
 
-          \`decode\` resolves the selected video again and parses and decodes a short audio sample. If \`fetch\` passed, inspect the decoder's error for a container or codec failure; the second resolution or network request can also fail independently. Receiving bytes alone does not establish that the track is playable.
+          \`decode\` resolves the selected video again and decodes it to the end. Check for early termination, a packet limit, a decoder error or a failed second request. If the audio ended early, compare the reported duration with the video's actual length.
 
           Run: ${RUN_URL}
 

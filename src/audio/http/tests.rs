@@ -174,7 +174,7 @@ fn request(url: &str) -> ChunkedHttpRequest {
             canonical_url: Url::parse("https://www.youtube.com/watch?v=source-id").unwrap(),
             title: "Example".to_owned(),
             channel: None,
-            duration: Duration::from_secs(60),
+            duration: Duration::from_millis(250),
             thumbnail_url: None,
         },
         url: url.to_owned(),
@@ -401,6 +401,23 @@ async fn network_audio_opens_and_decodes_without_seeking() {
             "no length probe or container seeks"
         );
     }
+}
+
+#[tokio::test]
+async fn the_probe_distinguishes_a_packet_limit_from_a_premature_clean_end() {
+    let tone = include_bytes!("../../../tests/fixtures/tone.webm");
+    let server = origin(Arc::new(tone.to_vec()), vec![Reply::Full; 3]).await;
+    let pipeline = pipeline(&server.url);
+    let mut track = request(&server.url).track;
+    track.duration = Duration::from_secs(210);
+    let sample = pipeline.probe(&track, 3).await.unwrap();
+    assert_eq!(sample.packets, 3);
+    assert!(!sample.reached_end);
+    let error = pipeline.probe(&track, 30_000).await.unwrap_err();
+    assert!(error.to_string().contains("audio ended early"), "{error}");
+    // 250 ms of real audio plus a small metadata discrepancy is acceptable.
+    track.duration = Duration::from_millis(2_200);
+    assert!(pipeline.probe(&track, 30_000).await.unwrap().reached_end);
 }
 
 #[tokio::test]

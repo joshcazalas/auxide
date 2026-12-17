@@ -267,11 +267,16 @@ readable, but the Discord token file need not exist. Run a locally built version
 `cargo run -- --config /path/to/config.toml youtube-probe ...` inside `nix develop`.
 
 The default sample is at most 250 audio packets. Standard output contains four tab-separated
-fields: video ID, packets decoded, audio frames decoded, and whether the parser reached the end
-of the stream. Logs go to standard error. `--packets 20000` requests a larger sample. Preparation
-and decoding each have a 60-second deadline; decoding runs at network speed rather than waiting
-for the song's playback duration. A successful sample proves those packets decoded, not that
-the rest of the track or Discord voice will work.
+fields giving the video ID, packets decoded, audio frames decoded, and whether the parser
+reached the end of the stream. Logs go to standard error. Preparation and decoding each
+have a 60-second deadline. Decoding runs at download speed.
+
+To reproduce the Source drift check, choose a 2–5 minute video and add `--packets 30000`.
+Look for `true` in the final field. A `false` means the probe stopped at the packet limit,
+so Source drift fails even if those packets decoded successfully. At end of stream, the
+probe checks the duration of the decoded frames against the video's advertised length.
+It allows up to two seconds of missing audio for rounding and padding. Discord voice still
+needs a separate listening check.
 
 `youtube-fetch` only checks delivery of bytes and cannot detect container or codec failures.
 Playback now opens the container and decoder before submitting a track to Songbird; the
